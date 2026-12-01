@@ -172,10 +172,13 @@ func (c *compactManager) wakeFoldIfNeeded(journalBytes int64) {
 	}
 }
 
+const compactRetryMax = 5 * time.Minute
+
 func (b *BlockList) runCompactCheckpointsAndFolds() {
 	c := b.compact
-	const retryDelay = time.Second
 	var retryAt time.Time
+	var foldRetryDelay time.Duration
+	var lastFoldError string
 	var requested bool
 	for {
 		c.checkpointMu.Lock()
@@ -212,9 +215,15 @@ func (b *BlockList) runCompactCheckpointsAndFolds() {
 				zlog.Error("Compact blocklist API fold failed", "error", err.Error())
 				return
 			}
-			if err != nil && c.refreshContext.Err() == nil {
-				zlog.Error("Compact blocklist API fold failed", "error", err.Error())
-				retryAt = time.Now().Add(retryDelay)
+			if err == nil {
+				foldRetryDelay, lastFoldError = 0, ""
+			} else if c.refreshContext.Err() == nil {
+				if message := err.Error(); foldRetryDelay == 0 || message != lastFoldError {
+					zlog.Error("Compact blocklist API fold failed", "error", message)
+					lastFoldError = message
+				}
+				foldRetryDelay = min(compactRetryMax, max(time.Second, 2*foldRetryDelay))
+				retryAt = time.Now().Add(foldRetryDelay)
 			}
 			requested = false
 			continue
@@ -274,10 +283,13 @@ func (c *compactManager) checkpointCompact() error {
 	c.checkpointMu.Lock()
 	if err == nil {
 		c.durable = *p
-	} else if c.failed == nil && c.checkpointDeadline.IsZero() {
-		// Preserve a later activation's deadline. Without one, rate-limit
-		// retries rather than losing the pending policy or spinning on I/O.
-		c.checkpointDeadline = time.Now().Add(max(c.checkpointWindow, time.Second))
+		c.checkpointBackoff = 0
+	} else if c.failed == nil {
+		// Retry the latest active policy. It includes any revision sealed
+		// during this write and may advance further before the retry.
+		c.readyCheckpoint = nil
+		c.checkpointBackoff = min(compactRetryMax, max(time.Second, 2*c.checkpointBackoff))
+		c.checkpointDeadline = time.Now().Add(c.checkpointBackoff)
 	}
 	c.inflight = nil
 	c.checkpointMu.Unlock()
