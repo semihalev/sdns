@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -28,6 +29,7 @@ import (
 	"github.com/semihalev/sdns/internal/compactset"
 	"github.com/semihalev/sdns/internal/mock"
 	"github.com/semihalev/sdns/middleware"
+	"github.com/semihalev/zlog/v2"
 )
 
 const compactSupported = runtime.GOOS == "linux" || runtime.GOOS == "darwin"
@@ -467,65 +469,96 @@ func TestCompactOwnerScanCancelsBeforeFiltering(t *testing.T) {
 }
 
 func TestCompactFoldAdmissionKeepsPendingEdits(t *testing.T) {
-	cfg := compactConfig(t)
-	b := compactFixture(t, cfg)
-	c := b.compact
-	if !b.Set("manual.test") {
-		t.Fatal("edit was not acknowledged")
+	logs, err := os.CreateTemp(t.TempDir(), "fold-log-")
+	if err != nil {
+		t.Fatal(err)
 	}
-	journal := c.journal
-	c.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
-		return compactAdmissionDisk{available: 32 << 20, capacity: 1 << 30, block: 4096}, nil
-	}
-	if err := foldCompactEdits(b); err == nil {
-		t.Fatal("fold ignored flash refusal")
-	}
-	if c.journal != journal || !b.Exists("manual.test") || !b.Set("after.test") {
-		t.Fatal("failed fold lost an edit or refused another API write")
-	}
-	// Refuse the manifest after sealing so subsequent attempts must reuse
-	// the same journal pair, even while the disk is temporarily full.
-	c.admissionObserver = compactTestAdmission()
-	var restored atomic.Bool
-	refused := make(chan string, 1)
-	committed := make(chan struct{}, 1)
-	c.syncBeforeRename = func(dir *os.File) error {
-		if !restored.Load() {
-			select {
-			case refused <- c.journal:
+	previous := zlog.Default()
+	logger := zlog.NewStructured()
+	logger.SetWriter(logs)
+	logger.SetLevel(zlog.LevelError)
+	zlog.SetDefault(logger)
+	t.Cleanup(func() {
+		zlog.SetDefault(previous)
+		_ = logs.Close()
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		b := compactFixture(t, compactConfig(t))
+		c := b.compact
+		if !b.Set("manual.test") {
+			t.Fatal("edit was not acknowledged")
+		}
+		journal := c.journal
+		c.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
+			return compactAdmissionDisk{available: 32 << 20, capacity: 1 << 30, block: 4096}, nil
+		}
+		if err := foldCompactEdits(b); err == nil {
+			t.Fatal("fold ignored flash refusal")
+		}
+		if c.journal != journal || !b.Exists("manual.test") || !b.Set("after.test") {
+			t.Fatal("failed fold lost an edit or refused another API write")
+		}
+		// Refuse the manifest after sealing; retries must reuse the journal.
+		c.admissionObserver = compactTestAdmission()
+		var attempts atomic.Int32
+		c.syncBeforeRename = func(dir *os.File) error {
+			attempt := attempts.Add(1)
+			switch {
+			case attempt <= 3:
+				return syscall.ENOSPC
+			case attempt == 12 || attempt == 14:
+				return dir.Sync()
 			default:
+				return syscall.EIO
 			}
-			return syscall.ENOSPC
 		}
-		return dir.Sync()
-	}
-	c.syncDirectory = notifyCompactCommit(committed)
-	startTestCompactCheckpoints(b)
-	c.wakeFold()
-	var sealedJournal string
-	for attempt := range 2 {
-		select {
-		case current := <-refused:
-			if current == journal || (attempt == 1 && current != sealedJournal) {
-				t.Fatalf("attempt %d used journal %q; initial = %q, sealed = %q", attempt+1, current, journal, sealedJournal)
+		startTestCompactCheckpoints(b)
+		defer b.Persist(context.Background())
+		c.wakeFold()
+		synctest.Wait()
+		sealed := c.journal
+		if got := attempts.Load(); got != 1 || sealed == journal {
+			t.Fatalf("first fold: attempts=%d, journal=%q (was %q)", got, sealed, journal)
+		}
+		for i, seconds := range []time.Duration{1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 1} {
+			if i == 11 {
+				m, err := readCompactManifest(c.dir)
+				if err != nil || m.Journal != sealed {
+					t.Fatalf("retry committed journal %q, want %q: %v", m.Journal, sealed, err)
+				}
+				if !b.Set("reset.test") {
+					t.Fatal("edit after successful fold was not acknowledged")
+				}
+				c.wakeFold()
+				synctest.Wait()
+				if got := attempts.Load(); got != 13 {
+					t.Fatalf("new fold after recovery: attempts=%d, want 13", got)
+				}
 			}
-			sealedJournal = current
-		case <-time.After(5 * time.Second):
-			t.Fatalf("attempt %d never reached manifest sync", attempt+1)
+			before := attempts.Load()
+			c.wakeFold() // Another request must not bypass backoff.
+			time.Sleep(seconds*time.Second - time.Nanosecond)
+			synctest.Wait()
+			if got := attempts.Load(); got != before {
+				t.Fatalf("fold retried before %ds: attempts=%d, want %d", seconds, got, before)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if got := attempts.Load(); got != before+1 || (i < 11 && c.journal != sealed) {
+				t.Fatalf("fold after %ds: attempts=%d, want %d; journal=%q", seconds, got, before+1, c.journal)
+			}
 		}
+		recovered := reopenCompactFixture(t, b)
+		rollingExpect(t, recovered, true, "manual.test", "after.test", "reset.test")
+	})
+	recorded, err := os.ReadFile(logs.Name()) //nolint:gosec // read the test's own log file
+	if err != nil {
+		t.Fatal(err)
 	}
-	restored.Store(true) // No further API edits, feed refresh, or explicit wake.
-	select {
-	case <-committed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("fold did not retry when flash headroom returned")
+	if got := bytes.Count(recorded, []byte("Compact blocklist API fold failed")); got != 3 {
+		t.Fatalf("logged %d fold failures, want three (ENOSPC, EIO, EIO after recovery)", got)
 	}
-	m, err := readCompactManifest(c.dir)
-	if err != nil || m.Journal != sealedJournal {
-		t.Fatalf("retry committed journal %q, want %q: %v", m.Journal, sealedJournal, err)
-	}
-	rollingExpect(t, b, true, "manual.test", "after.test")
-	rollingExpect(t, reopenCompactFixture(t, b), true, "manual.test", "after.test")
 }
 
 func TestCompactDistinctAPIEditsFoldAtThreshold(t *testing.T) {

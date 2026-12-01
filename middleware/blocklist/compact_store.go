@@ -172,10 +172,13 @@ func (c *compactManager) wakeFoldIfNeeded(journalBytes int64) {
 	}
 }
 
+const compactRetryMax = 5 * time.Minute
+
 func (b *BlockList) runCompactCheckpointsAndFolds() {
 	c := b.compact
-	const retryDelay = time.Second
 	var retryAt time.Time
+	var foldRetryDelay time.Duration
+	var lastFoldError string
 	var requested bool
 	for {
 		c.checkpointMu.Lock()
@@ -212,9 +215,15 @@ func (b *BlockList) runCompactCheckpointsAndFolds() {
 				zlog.Error("Compact blocklist API fold failed", "error", err.Error())
 				return
 			}
-			if err != nil && c.refreshContext.Err() == nil {
-				zlog.Error("Compact blocklist API fold failed", "error", err.Error())
-				retryAt = time.Now().Add(retryDelay)
+			if err == nil {
+				foldRetryDelay, lastFoldError = 0, ""
+			} else if c.refreshContext.Err() == nil {
+				if message := err.Error(); foldRetryDelay == 0 || message != lastFoldError {
+					zlog.Error("Compact blocklist API fold failed", "error", message)
+					lastFoldError = message
+				}
+				foldRetryDelay = min(compactRetryMax, max(time.Second, 2*foldRetryDelay))
+				retryAt = time.Now().Add(foldRetryDelay)
 			}
 			requested = false
 			continue
