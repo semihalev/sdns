@@ -37,7 +37,8 @@ func (b *BlockList) runCompactRefresh(refreshRemote bool) {
 	for {
 		select {
 		case <-timer.C:
-			if err := b.refreshCompact(refreshRemote); err != nil && (c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
+			if err := b.refreshCompact(refreshRemote); err != nil && !onlyCompactFeedFailures(err) &&
+				(c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
 				c.logRefreshFailure(err)
 			}
 			refreshRemote = true
@@ -79,6 +80,41 @@ func compactFeedError(uris []string, uri string, err error) error {
 		host = u.Host
 	}
 	return fmt.Errorf("blocklists[%d] %s: %w", slices.Index(uris, uri)+1, host, err)
+}
+
+type compactFeedFailure struct{ cause error }
+
+func (e compactFeedFailure) Error() string { return e.cause.Error() }
+func (e compactFeedFailure) Unwrap() error { return e.cause }
+
+// A stream error may be joined with an unrelated scratch cleanup error.
+func onlyCompactFeedFailures(err error) bool {
+	switch err := err.(type) {
+	case compactFeedFailure:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, cause := range err.Unwrap() {
+			if !onlyCompactFeedFailures(cause) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer) compactKeyPipe {
+	return openCompactKeyPipe(func(w io.Writer) error {
+		if wrap != nil {
+			w = wrap(w)
+		}
+		err := errors.Join(c.emitRollingResponse(w, body), body.Close())
+		if err != nil && !errors.Is(err, errRollingRAM) {
+			err = compactFeedFailure{compactFeedError(uris, uri, err)}
+		}
+		return err
+	}, body.cancel)
 }
 
 // A redirect failure can contain a complete Location, even after unwrapping

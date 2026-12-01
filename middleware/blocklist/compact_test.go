@@ -841,12 +841,63 @@ func awaitCompactTest[T any](t *testing.T, ctx context.Context, ch <-chan T, sta
 	}
 }
 
-func TestCompactRefreshIsAtomicAndSealsExpiredWindow(t *testing.T) {
+func TestCompactRefreshKeepsFailedFeed(t *testing.T) {
+	for _, mode := range []string{"delta", "rebuild"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := compactConfig(t)
+			local := writeCompactLocal(t, cfg.BlockListDir, "old-local.test\n")
+			var updated atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/bad":
+					if updated.Load() {
+						if got := r.Header.Get("If-None-Match"); got != `"saved"` {
+							t.Errorf("failed feed request validator = %q, want saved", got)
+						}
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("ETag", `"saved"`)
+					_, _ = io.WriteString(w, "kept.test\n")
+				case "/good":
+					if updated.Load() {
+						_, _ = io.WriteString(w, "new-remote.test\n")
+						return
+					}
+					_, _ = io.WriteString(w, "old-remote.test\n")
+				}
+			}))
+			defer server.Close()
+			cfg.BlockLists = []string{server.URL + "/bad", server.URL + "/good"}
+			b := compactFixture(t, cfg)
+			updated.Store(true)
+			if err := os.WriteFile(local, []byte("new-local.test\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if mode == "rebuild" {
+				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
+			} else {
+				err = b.refreshCompact(true)
+			}
+			if err == nil || !strings.Contains(err.Error(), "unexpected status 404") {
+				t.Fatalf("refresh = %v, want feed 404", err)
+			}
+			rollingExpect(t, b, true, "kept.test", "new-remote.test", "new-local.test")
+			rollingExpect(t, b, false, "old-remote.test", "old-local.test")
+			if got := b.compact.manifest.RollingSourceMetadata[compactSourceID(cfg.BlockLists[0])].ETag; got != `"saved"` {
+				t.Errorf("failed feed's stored validator = %q, want saved", got)
+			}
+		})
+	}
+}
+
+func TestCompactRefreshSealsExpiredWindow(t *testing.T) {
 	var revision atomic.Int32
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current := revision.Load()
-		if current == 2 && r.Header.Get("If-None-Match") != `"v0"` {
-			t.Error("failed pass exposed a staged validator")
+		if current == 2 && r.Header.Get("If-None-Match") != `"v1"` {
+			t.Error("successful feed's validator did not advance")
 		}
 		w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, current))
 		_, _ = fmt.Fprintf(w, "first-%d.test\n", current)
@@ -869,8 +920,8 @@ func TestCompactRefreshIsAtomicAndSealsExpiredWindow(t *testing.T) {
 	if err := b.refreshRolling(true); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("second feed refresh: %v; want unexpected EOF", err)
 	}
-	rollingExpect(t, b, true, "first-0.test", "second-0.test")
-	rollingExpect(t, b, false, "first-1.test", "second-1.test")
+	rollingExpect(t, b, true, "first-1.test", "second-0.test")
+	rollingExpect(t, b, false, "first-0.test", "second-1.test")
 	revision.Store(2)
 	if err := b.refreshRolling(true); err != nil {
 		t.Fatal(err)

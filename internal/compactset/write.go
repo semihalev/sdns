@@ -323,20 +323,36 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	// Tighten the reader bound as nonempty streams are found. Keep opening
 	// streams serially, and reduce the raw runs before opening the next one.
 	var sorter rollingInstallSorter
+	sortOwner := func(i int, body io.ReadCloser, openErr error) (int, error) {
+		if openErr != nil {
+			return 0, openErr
+		}
+		if body == nil {
+			return 0, errRolling
+		}
+		runs, err := sorter.sortRuns(ctx, rollingScanner(body, 4<<10), func(run int) string {
+			return runName(i, 0, run)
+		}, budget, opt.AdmitWrite, runBuffer)
+		return runs, errors.Join(err, body.Close())
+	}
 	for i, id := range opt.Owners {
 		if err := context.Cause(ctx); err != nil {
 			return m, err
 		}
 		body, openErr := owners[id]()
-		if openErr != nil {
-			return m, openErr
+		runs, err := sortOwner(i, body, openErr)
+		if err != nil && opt.RetryOwner != nil && ctx.Err() == nil {
+			retained, retryErr := opt.RetryOwner(id, err)
+			if retained != nil {
+				for run := range runs {
+					if e := os.Remove(runName(i, 0, run)); e != nil {
+						return m, errors.Join(e, retained.Close())
+					}
+				}
+				runs, err = sortOwner(i, retained, retryErr)
+			}
 		}
-		if body == nil {
-			return m, errRolling
-		}
-		scan := rollingScanner(body, 4<<10)
-		runs, sortErr := sorter.sortRuns(ctx, scan, func(run int) string { return runName(i, 0, run) }, budget, opt.AdmitWrite, runBuffer)
-		if err = errors.Join(sortErr, body.Close()); err != nil {
+		if err != nil {
 			return m, err
 		}
 		if runs == 0 {
@@ -1286,7 +1302,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		spans = append(spans, span{uint32(start), uint32(len(arena))}) //nolint:gosec // G115: the install arena is at most 8 MiB.
 	}
 	if err := scan.Err(); err != nil {
-		return 0, err
+		return runs, err
 	}
 	if err := flush(); err != nil {
 		return 0, err

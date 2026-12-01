@@ -66,8 +66,8 @@ A `304 Not Modified` response reuses existing rules; a downloaded feed with the
 same parsed rules leaves the policy files alone, though HTTP validators may
 still be checkpointed. An ordinary change writes a segment and folds part of
 the index rather than rewriting the entire base. Larger pending changes can
-cause more of the base to be folded. A failed pass does not publish a partial
-replacement.
+cause more of the base to be folded. A failed feed keeps its current rules and
+HTTP validators; other feeds and local files can still update.
 
 The [blocking rules]({{ '/docs/configuration/access-control/' | relative_url }}#blocking-names)
 still apply. Configured rules and manual API edits are separate from the feed

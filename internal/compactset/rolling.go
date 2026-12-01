@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"path/filepath"
 	"runtime"
@@ -65,6 +66,9 @@ type RollingOptions struct {
 	// AdmitWrite approves growth in a file's logical size before BuildRolling
 	// writes it, allowing the caller to account for blocks allocated on disk.
 	AdmitWrite func(oldSize, newSize uint64) error
+	// RetryOwner may replace a failed build input with a retained stream.
+	// A nil stream leaves the failure fatal.
+	RetryOwner func(id string, err error) (io.ReadCloser, error)
 }
 
 // rollingFile identifies a digest-verified immutable file by basename.

@@ -595,6 +595,8 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		}), nil
 	}
 	current := c.base
+	var feedErrors []error
+	var beforeFeed rollingInstallInput
 	stored := func(id string) (io.ReadCloser, error) {
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
@@ -602,6 +604,18 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	}
 	for _, id := range [...]string{compactAPIAdd, compactAPIRemove} {
 		owners[id] = func() (io.ReadCloser, error) { return stored(id) }
+	}
+	if current != nil {
+		opt.RetryOwner = func(id string, err error) (io.ReadCloser, error) {
+			if !onlyCompactFeedFailures(err) {
+				return nil, err
+			}
+			zlog.Warn("Keeping stored compact blocklist feed", "error", err.Error())
+			feedErrors = append(feedErrors, err)
+			input = beforeFeed
+			metadata[id] = c.manifest.RollingSourceMetadata[id]
+			return stored(id)
+		}
 	}
 	for _, uri := range uris {
 		id := compactSourceID(uri)
@@ -611,21 +625,16 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 				metadata[id] = next
 				return stored(id)
 			}
+			beforeFeed = input
 			body, transport, err := requestCompactSource(c.refreshContext, uri, next)
 			if err != nil {
-				return nil, compactFeedError(uris, uri, err)
+				return nil, compactFeedFailure{compactFeedError(uris, uri, err)}
 			}
 			metadata[id] = transport
 			if body == nil {
 				return stored(id)
 			}
-			return openCompactKeyPipe(func(w io.Writer) error {
-				err := errors.Join(c.emitRollingResponse(input.wrap(w), body), body.Close())
-				if err == nil {
-					return nil
-				}
-				return compactFeedError(uris, uri, err)
-			}, body.cancel), nil
+			return c.openRollingFeed(uris, uri, body, input.wrap), nil
 		}
 	}
 	m, err := compactset.BuildRolling(c.refreshContext, opt, int64(workspace), owners, previous) //nolint:gosec // workspace is capped at 1 GiB
@@ -645,11 +654,11 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	} else {
 		zlog.Info("Compact blocklist installed", "rolling_keys", m.Count)
 	}
-	return nil
+	return errors.Join(feedErrors...)
 }
 
 // A pass stages successful downloads and publishes at most one base generation.
-// A failed download or build leaves the entire active policy unchanged.
+// A failed feed keeps its rules; a failed build leaves the active policy unchanged.
 func (b *BlockList) refreshRolling(refreshRemote bool) error {
 	c := b.compact
 	if c.closed {
@@ -691,13 +700,14 @@ func (b *BlockList) refreshRolling(refreshRemote bool) error {
 	zlog.Info("Rebuilding compact blocklist", "reason", err.Error())
 	supersedesUndurable := c.manifest.Rolling != c.durable.manifest.Rolling
 	buildErr := b.buildRolling(refreshRemote, available, workspace)
-	if buildErr != nil || supersedesUndurable {
+	buildFailed := buildErr != nil && !onlyCompactFeedFailures(buildErr)
+	if buildFailed || supersedesUndurable {
 		c.sweepCompactFiles("rebuild", nil)
 	}
-	if buildErr != nil {
+	if buildFailed {
 		return errors.Join(err, buildErr)
 	}
-	return nil
+	return buildErr
 }
 
 // A nonzero failedLocalWorkspace is the budget exhausted by local input.
@@ -774,7 +784,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		for _, change := range changes {
 			closeErr = errors.Join(closeErr, change.Close())
 		}
-		if err != nil || supersedesUndurable || closeErr != nil {
+		if err != nil && !onlyCompactFeedFailures(err) || supersedesUndurable || closeErr != nil {
 			c.sweepCompactFiles("refresh", closeErr)
 		}
 	}()
@@ -790,6 +800,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			return 0, err
 		}
 	}
+	var feedErrors []error
 	for _, uri := range uris {
 		id := compactSourceID(uri)
 		if _, seen := metadata[id]; seen {
@@ -800,14 +811,29 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			return 0, fmt.Errorf("unknown compact rolling source %s", id)
 		}
 		body, transport, err := requestCompactSource(c.refreshContext, uri, next)
-		if err == nil && body != nil {
+		switch {
+		case err != nil:
+			err = compactFeedFailure{compactFeedError(b.cfg.BlockLists, uri, err)}
+		case body != nil:
+			opened := false
 			err = diff(id, func() compactKeyPipe {
-				return openCompactKeyPipe(func(w io.Writer) error { return c.emitRollingResponse(w, body) }, body.cancel)
+				opened = true
+				return c.openRollingFeed(b.cfg.BlockLists, uri, body, nil)
 			})
-			err = errors.Join(err, body.Close())
+			if !opened {
+				_ = body.Close()
+			}
 		}
 		if err != nil {
-			return 0, compactFeedError(b.cfg.BlockLists, uri, err)
+			if ctxErr := c.refreshContext.Err(); ctxErr != nil {
+				return 0, ctxErr
+			}
+			if !onlyCompactFeedFailures(err) {
+				return 0, err
+			}
+			zlog.Warn("Keeping stored compact blocklist feed", "error", err.Error())
+			feedErrors = append(feedErrors, err)
+			transport = next
 		}
 		metadata[id] = transport
 	}
@@ -818,7 +844,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			}
 		}
 		zlog.Debug("Compact blocklist refresh unchanged")
-		return 0, nil
+		return 0, errors.Join(feedErrors...)
 	}
 	if err := c.refreshContext.Err(); err != nil {
 		return 0, err
@@ -834,7 +860,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		return 0, err
 	}
 	zlog.Info("Compact blocklist updated", "revision", m.Sequence, "rolling_keys", m.Count)
-	return 0, nil
+	return 0, errors.Join(feedErrors...)
 }
 
 func (b *BlockList) publishRolling(rolling *compactset.RollingManifest, metadata map[string]compactRollingSourceMetadata, fingerprint string, open func() (*compactset.Rolling, error)) (err error) {
