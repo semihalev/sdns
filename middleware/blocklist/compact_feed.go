@@ -38,12 +38,13 @@ func (b *BlockList) runCompactRefresh() {
 	retry := time.Second
 	for {
 		var err error
-		var pending bool
+		var pending, feedSucceeded bool
 		select {
 		case <-timer.C:
 			c.mu.Lock()
 			err = b.refreshRolling(true)
 			pending = len(c.pendingFeedShrinks) != 0
+			feedSucceeded = c.feedSucceeded
 			c.finishCompactBuilder()
 			if err != nil && !onlyCompactFeedFailures(err) &&
 				(c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
@@ -62,11 +63,12 @@ func (b *BlockList) runCompactRefresh() {
 			// A reduced feed needs a later pass to confirm it, and not one
 			// so soon that it reads the same half-written file.
 			wait = max(wait, time.Minute)
-		case err == nil:
+		case err == nil || feedSucceeded:
 			retry = 0
 		case retry > 0 && retry <= lastStartupRetry:
 			// At startup this server may not be listening as the system's
-			// resolver yet. Retry early without making it a steady-state poll.
+			// resolver yet. Retry early while no feed request has succeeded,
+			// without making it a steady-state poll.
 			if wait <= 0 || retry < wait {
 				wait = retry
 			}

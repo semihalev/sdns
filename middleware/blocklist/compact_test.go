@@ -1354,6 +1354,44 @@ func TestCompactColdStartRetriesUnavailableFeed(t *testing.T) {
 	rollingExpect(t, b, true, "remote.test")
 }
 
+func TestCompactColdStartDoesNotRetryPartialFeedFailure(t *testing.T) {
+	cfg := compactConfig(t)
+	cfg.BlocklistRefreshInterval.Duration = 0
+	cfg.BlocklistCheckpointWindow.Duration = 0
+	var failed, healthy atomic.Int32
+	feeds := http.NewServeMux()
+	feeds.HandleFunc("/bad", func(w http.ResponseWriter, r *http.Request) {
+		failed.Add(1)
+		http.NotFound(w, r)
+	})
+	feeds.HandleFunc("/good", func(w http.ResponseWriter, _ *http.Request) {
+		healthy.Add(1)
+		_, _ = io.WriteString(w, "remote.test\n")
+	})
+	server := httptest.NewServer(feeds)
+	defer server.Close()
+	cfg.BlockLists = []string{server.URL + "/bad", server.URL + "/good"}
+
+	b := &BlockList{cfg: cfg, nullroute: net.IPv4zero}
+	if _, err := b.initCompact(compactTestAdmission()); err != nil {
+		t.Fatalf("startup with one unavailable feed: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	c := b.compact
+	c.workersDone = make(chan struct{})
+	go func() {
+		defer close(c.workersDone)
+		b.runCompactRefresh()
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	awaitCompactTest(t, ctx, c.workersDone, "startup refresh exit")
+	rollingExpect(t, b, true, "remote.test")
+	if bad, good := failed.Load(), healthy.Load(); bad != 1 || good != 1 {
+		t.Errorf("feed requests: failed = %d, healthy = %d; want one each", bad, good)
+	}
+}
+
 func TestCompactShutdownCancelsFeedWithoutUnmapping(t *testing.T) {
 	var calls atomic.Int32
 	started, canceled := make(chan struct{}), make(chan struct{})

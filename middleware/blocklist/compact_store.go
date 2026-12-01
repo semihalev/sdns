@@ -702,6 +702,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			if err != nil {
 				return nil, compactFeedFailure{compactFeedError(uris, uri, err)}
 			}
+			c.feedSucceeded = true
 			metadata[id] = transport
 			if body == nil {
 				return stored(id), nil
@@ -906,6 +907,9 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			return 0, fmt.Errorf("unknown compact rolling source %s", id)
 		}
 		body, transport, err := requestCompactSource(c.refreshContext, uri, next)
+		if err == nil {
+			c.feedSucceeded = true
+		}
 		switch {
 		case err != nil:
 			err = compactFeedFailure{compactFeedError(b.cfg.BlockLists, uri, err)}
