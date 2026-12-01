@@ -1203,69 +1203,59 @@ func TestCompactFoldWakeDoesNotDelayFeedCheckpoint(t *testing.T) {
 }
 
 func TestCompactCheckpointRetriesAfterFlashHeadroomReturns(t *testing.T) {
-	cfg := compactConfig(t)
-	var revision atomic.Int32
-	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, "revision-%d.test\n", revision.Load())
-	}))
-	defer feed.Close()
-	cfg.BlockLists = []string{feed.URL}
-	b := compactFixture(t, cfg)
-	revision.Store(1)
-	if err := b.refreshCompact(true); err != nil {
-		t.Fatal(err)
-	}
-	c := b.compact
-	manifest := filepath.Join(cfg.BlocklistCompactDir, "manifest.json")
-	original, err := os.ReadFile(manifest) //nolint:gosec // read the manifest in this test's temporary directory
-	if err != nil {
-		t.Fatal(err)
-	}
-	const capacity = 500 << 20
-	const reserve = capacity / 10
-	retry, releaseRetry := make(chan struct{}), make(chan struct{})
-	attempts := 0
-	c.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
-		attempts++
-		if attempts == 1 {
-			return compactAdmissionDisk{available: reserve, capacity: capacity, block: 4096}, nil
-		}
-		if attempts == 2 {
-			close(retry)
-			select {
-			case <-releaseRetry:
-			case <-c.refreshContext.Done():
+	synctest.Test(t, func(t *testing.T) {
+		cfg := compactConfig(t)
+		writeCompactLocal(t, cfg.BlockListDir, "original.test\n")
+		b := compactFixture(t, cfg)
+		c := b.compact
+		var attempts atomic.Int32
+		c.syncBeforeRename = func(dir *os.File) error {
+			switch attempts.Add(1) {
+			case 1, 2, 4:
+				return syscall.ENOSPC
+			default:
+				return dir.Sync()
 			}
 		}
-		return compactAdmissionDisk{available: reserve + 4<<20, capacity: capacity, block: 4096}, nil
-	}
-	c.syncDirectory = func(dir *os.File) error {
-		defer c.cancelRefresh()
-		return dir.Sync()
-	}
-	c.checkpointWindow = time.Second
-	c.checkpointDeadline = time.Now()
-	startTestCompactCheckpoints(b)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	awaitCompactTest(t, ctx, retry, "checkpoint retry without another activation")
-	after, err := os.ReadFile(manifest) //nolint:gosec // read the manifest in this test's temporary directory
-	if err != nil || !bytes.Equal(after, original) {
-		t.Fatalf("the refused checkpoint replaced the durable manifest: %v", err)
-	}
-	if !b.Exists("revision-1.test") || b.Exists("revision-0.test") {
-		t.Fatal("checkpoint attempt changed the active policy")
-	}
-	close(releaseRetry)
-	awaitCompactTest(t, ctx, c.workersDone, "checkpoint completion")
-	if err := b.Close(); err != nil {
-		t.Fatal(err)
-	}
-	feed.Close()
-	recovered := compactFixture(t, cfg)
-	if !recovered.Exists("revision-1.test") || recovered.Exists("revision-0.test") {
-		t.Fatal("offline restart did not recover the deferred retry")
-	}
+		startTestCompactCheckpoints(b)
+		defer b.Persist(context.Background())
+		for i, name := range []string{"first.test", "second.test"} {
+			previous := c.durable.manifest.Rolling.Sequence
+			writeCompactLocal(t, cfg.BlockListDir, name+"\n")
+			if err := b.refreshCompact(false); err != nil {
+				t.Fatal(err)
+			}
+			active := c.manifest.Rolling.Sequence
+			delays := []time.Duration{cfg.BlocklistCheckpointWindow.Duration, time.Second}
+			if i == 0 {
+				delays = append(delays, 2*time.Second)
+			}
+			for j, delay := range delays {
+				before := attempts.Load()
+				time.Sleep(delay - time.Nanosecond)
+				synctest.Wait()
+				if attempts.Load() != before {
+					t.Fatalf("checkpoint retried before %s", delay)
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if got := attempts.Load(); got != before+1 {
+					t.Fatalf("checkpoint after %s: attempts=%d, want %d", delay, got, before+1)
+				}
+				want := previous
+				if j == len(delays)-1 {
+					want = active
+				}
+				if m, err := readCompactManifest(c.dir); err != nil || m.Rolling.Sequence != want {
+					t.Fatalf("manifest after attempt %d: want sequence %d, got %v (err=%v)", before+1, want, m.Rolling, err)
+				}
+				rollingExpect(t, b, true, name)
+			}
+		}
+		recovered := reopenCompactFixture(t, b)
+		rollingExpect(t, recovered, true, "second.test")
+		rollingExpect(t, recovered, false, "first.test", "original.test")
+	})
 }
 
 func TestCompactCleanupPreservesUnrelatedFiles(t *testing.T) {

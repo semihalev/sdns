@@ -283,10 +283,13 @@ func (c *compactManager) checkpointCompact() error {
 	c.checkpointMu.Lock()
 	if err == nil {
 		c.durable = *p
-	} else if c.failed == nil && c.checkpointDeadline.IsZero() {
-		// Preserve a later activation's deadline. Without one, rate-limit
-		// retries rather than losing the pending policy or spinning on I/O.
-		c.checkpointDeadline = time.Now().Add(max(c.checkpointWindow, time.Second))
+		c.checkpointBackoff = 0
+	} else if c.failed == nil {
+		// Retry the latest active policy. It includes any revision sealed
+		// during this write and may advance further before the retry.
+		c.readyCheckpoint = nil
+		c.checkpointBackoff = min(compactRetryMax, max(time.Second, 2*c.checkpointBackoff))
+		c.checkpointDeadline = time.Now().Add(c.checkpointBackoff)
 	}
 	c.inflight = nil
 	c.checkpointMu.Unlock()

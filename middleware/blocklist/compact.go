@@ -56,7 +56,8 @@ type compactManager struct {
 	readyCheckpoint    *compactCheckpoint // sealed snapshot awaiting a checkpoint write, independent of inflight
 	checkpointWake     chan struct{}
 	checkpointWindow   time.Duration
-	checkpointDeadline time.Time // under checkpointMu; the first uncheckpointed manifest change opens the window
+	checkpointDeadline time.Time     // under checkpointMu; next window expiry or write retry
+	checkpointBackoff  time.Duration // under checkpointMu
 	base               *compactset.Rolling
 	cleanupPending     bool            // under mu or exclusive startup ownership
 	pending            map[string]bool // latest edits in the writable journal(s)
