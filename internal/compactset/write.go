@@ -373,14 +373,13 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 			})
 		}
 		if err != nil && opt.RetryOwner != nil && ctx.Err() == nil {
-			retained, retryErr := opt.RetryOwner(id, err)
-			if retained != nil {
+			if retained := opt.RetryOwner(id, err); retained != nil {
 				for run := range candidate.count {
 					if e := os.Remove(runName(i, candidate.pass, run)); e != nil {
 						return m, errors.Join(e, retained.Close())
 					}
 				}
-				runs, err = sortOwner(i, retained, retryErr)
+				runs, err = sortOwner(i, retained, nil)
 				candidate.pass, candidate.count = 0, runs
 			}
 		}

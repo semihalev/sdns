@@ -69,7 +69,7 @@ type RollingOptions struct {
 	AdmitWrite func(oldSize, newSize uint64) error
 	// RetryOwner may replace a failed build input with a retained stream.
 	// A nil stream leaves the failure fatal.
-	RetryOwner func(id string, err error) (io.ReadCloser, error)
+	RetryOwner func(id string, err error) io.ReadCloser
 	// CheckOwner validates a sorted candidate before BuildRolling keeps it.
 	// count returns its unique key count and need only be called when needed.
 	CheckOwner func(id string, count func() (int, error)) error

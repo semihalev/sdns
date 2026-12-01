@@ -648,20 +648,20 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	current := c.base
 	var feedErrors []error
 	var beforeFeed rollingInstallInput
-	ownerCount := c.rollingOwnerCount()
 	var feedURI, feedID string
-	stored := func(id string) (io.ReadCloser, error) {
+	stored := func(id string) io.ReadCloser {
 		if previous == nil || !slices.Contains(previous.Owners, id) {
-			return io.NopCloser(strings.NewReader("")), nil
+			return io.NopCloser(strings.NewReader(""))
 		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
-		}), nil
+		})
 	}
 	for _, id := range [...]string{compactAPIAdd, compactAPIRemove} {
-		owners[id] = func() (io.ReadCloser, error) { return stored(id) }
+		owners[id] = func() (io.ReadCloser, error) { return stored(id), nil }
 	}
-	if current != nil {
+	if current != nil && refreshRemote {
+		ownerCount := c.rollingOwnerCount()
 		opt.CheckOwner = func(id string, count func() (int, error)) error {
 			if id != feedID {
 				return nil
@@ -676,9 +676,9 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			}
 			return c.checkCompactFeedShrink(uris, feedURI, id, before, after)
 		}
-		opt.RetryOwner = func(id string, err error) (io.ReadCloser, error) {
+		opt.RetryOwner = func(id string, err error) io.ReadCloser {
 			if !onlyCompactFeedFailures(err) {
-				return nil, err
+				return nil
 			}
 			zlog.Warn("Keeping stored compact blocklist feed", "error", err.Error())
 			feedErrors = append(feedErrors, err)
@@ -693,7 +693,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			next := c.manifest.RollingSourceMetadata[id]
 			if !refreshRemote {
 				metadata[id] = next
-				return stored(id)
+				return stored(id), nil
 			}
 			feedID = ""
 			beforeFeed = input
@@ -704,7 +704,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			metadata[id] = transport
 			if body == nil {
 				delete(c.pendingFeedShrinks, id)
-				return stored(id)
+				return stored(id), nil
 			}
 			if current != nil {
 				feedURI, feedID = uri, id
