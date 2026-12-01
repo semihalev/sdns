@@ -84,13 +84,6 @@ func compactSourceID(uri string) string {
 	return fmt.Sprintf("%x", sum)
 }
 
-func (b *BlockList) refreshCompact(refreshRemote bool) error {
-	c := b.compact
-	c.mu.Lock()
-	defer c.finishCompactBuilder()
-	return b.refreshRolling(refreshRemote)
-}
-
 func (c *compactManager) logRefreshFailure(err error) {
 	active, durable := c.compactPolicyAges()
 	zlog.Error("Compact blocklist refresh failed", "error", err.Error(), "active_policy_age", active.String(), "last_durable_policy_age", durable.String())

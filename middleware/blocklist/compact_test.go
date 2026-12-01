@@ -79,6 +79,14 @@ func compactConfig(t testing.TB) *config.Config {
 	dir := t.TempDir()
 	return &config.Config{Directory: dir, BlockListDir: filepath.Join(dir, "lists"), BlocklistCompact: true, BlocklistCompactDir: filepath.Join(dir, "compact"), BlocklistCheckpointWindow: config.Duration{Duration: 24 * time.Hour}}
 }
+
+func (b *BlockList) refreshCompact(refreshRemote bool) error {
+	c := b.compact
+	c.mu.Lock()
+	defer c.finishCompactBuilder()
+	return b.refreshRolling(refreshRemote)
+}
+
 func TestCompactIdentityPersistence(t *testing.T) {
 	cfg := compactConfig(t)
 	cfg.Blocklist = []string{"example.org", "child.example.org", "*.wild.org", "exempt.org"}
