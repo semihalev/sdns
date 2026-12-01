@@ -26,11 +26,7 @@ func linuxCompactAvailableMemory() (uint64, error) {
 		return 0, err
 	}
 	const mount = "/sys/fs/cgroup"
-	id, err := compactMountID(mount)
-	if errors.Is(err, os.ErrPermission) {
-		compactWarnCgroupPermission(err)
-		return host, nil
-	}
+	id, _ := compactMountID(mount)
 	group, err := compactRollingCgroupAvailableAt(mount, "/proc/self/mountinfo", "/proc/self/cgroup", id)
 	return min(host, group), err
 }
