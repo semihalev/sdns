@@ -417,6 +417,7 @@ func rollingMapFile(ctx context.Context, path string, minimum int64, want uint64
 		}
 		return nil, fmt.Errorf("%w: digest mismatch for %s", errRolling, filepath.Base(path))
 	}
+	adviseRandom(data)
 	return data, nil
 }
 

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -441,10 +442,13 @@ func (c *Config) validateTrustAndIdentity(add func(string, ...any)) {
 		{"blocklist_refresh_interval", c.BlocklistRefreshInterval},
 		{"blocklist_checkpoint_window", c.BlocklistCheckpointWindow},
 	} {
-		if setting.value.Duration < 0 {
+		switch delay := setting.value.Duration; {
+		case delay < 0:
 			add("%s must be nonnegative", setting.key)
-		} else if setting.value.Duration > 0 && !c.BlocklistCompact {
+		case delay > 0 && !c.BlocklistCompact:
 			add("%s requires blocklist_compact", setting.key)
+		case setting.key == "blocklist_refresh_interval" && delay > 0 && delay < time.Minute:
+			add("blocklist_refresh_interval must be 0s or at least 1m")
 		}
 	}
 

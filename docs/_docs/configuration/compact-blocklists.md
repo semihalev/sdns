@@ -26,7 +26,7 @@ blocklist_compact = true
 |---|---|---|
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
-| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value waits this long between passes. There is no periodic pass without remote URLs. |
+| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. There is no periodic pass without remote URLs. |
 | `blocklist_checkpoint_window` | `"24h"` when enabled | Time before capturing uncheckpointed policy. Explicit `"0s"` makes it eligible for capture immediately; disk I/O still runs in the background. |
 
 Both durations must be nonnegative, and positive values require compact mode.
@@ -81,7 +81,8 @@ not a surviving parent rule or independently stored child rules.
 On Linux, memory checks use `MemAvailable` or the tightest remaining memory
 under applicable cgroup v2 limits, including ancestors visible through the
 cgroup mount, whichever is smaller.
-If the cgroup mount is absent or is not v2, only `MemAvailable` applies.
+If the cgroup mount is absent or is not v2, or permissions prevent probing its
+limits, only `MemAvailable` applies.
 The checks estimate memory to prepare the update and reopen it later. They do
 not cap the process or account for future changes in available RAM. Mapped
 pages still use RAM when resident. If a delta is too large or does not fit in
@@ -94,10 +95,10 @@ capped at 1 GiB. Filesystem space checks still apply.
 
 Before staging a candidate, sdns budgets its writes against usable free space
 on the compact filesystem, leaving the greater of 32 MiB or 10% of filesystem
-capacity free, plus room for a checkpoint. The checkpoint rechecks available
-space before writing. On Linux the data barrier uses `syncfs`, which can flush
-unrelated dirty data on the same filesystem. Darwin syncs the new files
-individually.
+capacity (capped at 4 GiB) free, plus room for a checkpoint. The checkpoint
+rechecks available space before writing. On Linux the data barrier uses
+`syncfs`, which can flush unrelated dirty data on the same filesystem. Darwin
+syncs the new files individually.
 
 ## Checkpoints and recovery
 

@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/semihalev/zlog/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,9 +26,21 @@ func linuxCompactAvailableMemory() (uint64, error) {
 		return 0, err
 	}
 	const mount = "/sys/fs/cgroup"
-	id, _ := compactMountID(mount)
+	id, err := compactMountID(mount)
+	if errors.Is(err, os.ErrPermission) {
+		compactWarnCgroupPermission(err)
+		return host, nil
+	}
 	group, err := compactRollingCgroupAvailableAt(mount, "/proc/self/mountinfo", "/proc/self/cgroup", id)
 	return min(host, group), err
+}
+
+var compactCgroupPermissionWarning sync.Once
+
+func compactWarnCgroupPermission(err error) {
+	compactCgroupPermissionWarning.Do(func() {
+		zlog.Warn("Compact blocklist cannot read cgroup memory limits; using host MemAvailable", "error", err.Error())
+	})
 }
 
 // compactMountID returns zero when fdinfo does not contain a mount ID.
@@ -48,8 +62,14 @@ func compactMountID(path string) (uint64, error) {
 	return 0, nil
 }
 
-func compactRollingCgroupAvailableAt(mount, mountinfo, cgroup string, id uint64) (uint64, error) {
-	mount, err := filepath.EvalSymlinks(mount)
+func compactRollingCgroupAvailableAt(mount, mountinfo, cgroup string, id uint64) (available uint64, err error) {
+	defer func() {
+		if errors.Is(err, os.ErrPermission) {
+			compactWarnCgroupPermission(err)
+			available, err = math.MaxUint64, nil
+		}
+	}()
+	mount, err = filepath.EvalSymlinks(mount)
 	if os.IsNotExist(err) {
 		return math.MaxUint64, nil
 	}
@@ -147,6 +167,34 @@ func compactCgroupTreeAvailable(root, group string) (uint64, error) {
 			used, err := strconv.ParseUint(strings.TrimSpace(string(current)), 10, 64)
 			if err != nil {
 				return 0, fmt.Errorf("invalid cgroup memory.current: %w", err)
+			}
+			// Inactive file cache can be reclaimed without reducing the
+			// cgroup's working set, except for dirty or in-flight writes.
+			if stats, err := os.ReadFile(filepath.Join(group, "memory.stat")); err == nil { //nolint:gosec // group is a clean kernel cgroup path
+				var inactive, dirty, writeback uint64
+				for line := range strings.SplitSeq(string(stats), "\n") {
+					key, value, _ := strings.Cut(line, " ")
+					var counter *uint64
+					switch key {
+					case "inactive_file":
+						counter = &inactive
+					case "file_dirty":
+						counter = &dirty
+					case "file_writeback":
+						counter = &writeback
+					default:
+						continue
+					}
+					n, err := strconv.ParseUint(value, 10, 64)
+					if err != nil {
+						inactive = 0
+						break
+					}
+					*counter = n
+				}
+				inactive -= min(inactive, dirty)
+				inactive -= min(inactive, writeback)
+				used -= min(used, inactive)
 			}
 			available = min(available, limit-min(limit, used))
 		}

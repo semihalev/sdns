@@ -23,11 +23,11 @@ func openRollingArtifact(path string) (*os.File, error) {
 }
 
 func mapFile(f *os.File, n int) ([]byte, error) {
-	b, e := unix.Mmap(int(f.Fd()), 0, n, unix.PROT_READ, unix.MAP_SHARED)
-	if e == nil {
-		_ = unix.Madvise(b, unix.MADV_RANDOM)
-	}
-	return b, e
+	return unix.Mmap(int(f.Fd()), 0, n, unix.PROT_READ, unix.MAP_SHARED)
+}
+
+func adviseRandom(data []byte) {
+	_ = unix.Madvise(data, unix.MADV_RANDOM)
 }
 
 func unmapFile(b []byte) error {

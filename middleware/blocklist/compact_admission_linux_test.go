@@ -14,6 +14,23 @@ import (
 	"github.com/semihalev/sdns/internal/compactset"
 )
 
+func TestCompactCgroupPermissionFallsBackToHost(t *testing.T) {
+	mount := t.TempDir()
+	mountinfo := filepath.Join(mount, "mountinfo")
+	if err := os.WriteFile(mountinfo, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(mountinfo); !errors.Is(err, os.ErrPermission) { //nolint:gosec // test-owned path
+		if err == nil {
+			t.Skip("process can read files without read permission")
+		}
+		t.Fatal(err)
+	}
+	if got, err := compactRollingCgroupAvailableAt(mount, mountinfo, "", 0); err != nil || got != math.MaxUint64 {
+		t.Fatalf("denied mountinfo: available = %d, error = %v; want no cgroup constraint", got, err)
+	}
+}
+
 func TestCompactRollingCgroupMount(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -94,6 +111,23 @@ func TestCompactRollingCgroupMount(t *testing.T) {
 	write(cgroup, "0::/\n")
 	if _, err := compactRollingCgroupAvailableAt(mount, mountinfo, cgroup, 32); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing memory.current: got %v; want os.ErrNotExist", err)
+	}
+}
+
+func TestCompactCgroupCreditsReclaimableFileCache(t *testing.T) {
+	const MiB = 1 << 20
+	group := t.TempDir()
+	for name, value := range map[string]string{
+		"memory.max":     "268435456\n",
+		"memory.current": "251658240\n",
+		"memory.stat":    "active_file 67108864\ninactive_file 134217728\nfile_dirty 16777216\nfile_writeback 8388608\n",
+	} {
+		if err := os.WriteFile(filepath.Join(group, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := compactCgroupTreeAvailable(group, group); err != nil || got != 120*MiB {
+		t.Fatalf("available = %d, error = %v; want 120 MiB", got, err)
 	}
 }
 
