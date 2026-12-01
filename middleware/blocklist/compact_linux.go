@@ -148,6 +148,34 @@ func compactCgroupTreeAvailable(root, group string) (uint64, error) {
 			if err != nil {
 				return 0, fmt.Errorf("invalid cgroup memory.current: %w", err)
 			}
+			// Inactive file cache can be reclaimed without reducing the
+			// cgroup's working set, except for dirty or in-flight writes.
+			if stats, err := os.ReadFile(filepath.Join(group, "memory.stat")); err == nil { //nolint:gosec // group is a clean kernel cgroup path
+				var inactive, dirty, writeback uint64
+				for line := range strings.SplitSeq(string(stats), "\n") {
+					key, value, _ := strings.Cut(line, " ")
+					var counter *uint64
+					switch key {
+					case "inactive_file":
+						counter = &inactive
+					case "file_dirty":
+						counter = &dirty
+					case "file_writeback":
+						counter = &writeback
+					default:
+						continue
+					}
+					n, err := strconv.ParseUint(value, 10, 64)
+					if err != nil {
+						inactive = 0
+						break
+					}
+					*counter = n
+				}
+				inactive -= min(inactive, dirty)
+				inactive -= min(inactive, writeback)
+				used -= min(used, inactive)
+			}
 			available = min(available, limit-min(limit, used))
 		}
 		if group == root {

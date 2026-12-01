@@ -97,6 +97,23 @@ func TestCompactRollingCgroupMount(t *testing.T) {
 	}
 }
 
+func TestCompactCgroupCreditsReclaimableFileCache(t *testing.T) {
+	const MiB = 1 << 20
+	group := t.TempDir()
+	for name, value := range map[string]string{
+		"memory.max":     "268435456\n",
+		"memory.current": "251658240\n",
+		"memory.stat":    "active_file 67108864\ninactive_file 134217728\nfile_dirty 16777216\nfile_writeback 8388608\n",
+	} {
+		if err := os.WriteFile(filepath.Join(group, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := compactCgroupTreeAvailable(group, group); err != nil || got != 120*MiB {
+		t.Fatalf("available = %d, error = %v; want 120 MiB", got, err)
+	}
+}
+
 func TestCompactRollingCgroupMissingMountpoint(t *testing.T) {
 	dir := t.TempDir()
 	got, err := compactRollingCgroupAvailableAt(filepath.Join(dir, "missing"), filepath.Join(dir, "mountinfo"), filepath.Join(dir, "cgroup"), 0)
