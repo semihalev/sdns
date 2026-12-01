@@ -614,7 +614,6 @@ func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, b
 				"feed shrunk from %d to %d rules; waiting for confirmation", before, after))}
 		}
 	}
-	delete(c.pendingFeedShrinks, id)
 	return nil
 }
 
@@ -661,6 +660,8 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		owners[id] = func() (io.ReadCloser, error) { return stored(id), nil }
 	}
 	if current != nil && refreshRemote {
+		// The rebuild fetches every feed again, so only its results count.
+		c.pendingFeedShrinks = nil
 		ownerCount := c.rollingOwnerCount()
 		opt.CheckOwner = func(id string, count func() (int, error)) error {
 			if id != feedID {
@@ -703,7 +704,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			}
 			metadata[id] = transport
 			if body == nil {
-				delete(c.pendingFeedShrinks, id)
 				return stored(id), nil
 			}
 			if current != nil {
@@ -916,7 +916,6 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 				return c.openRollingFeed(b.cfg.BlockLists, uri, body, nil)
 			}, func(change *compactset.RollingChange) error {
 				if change == nil || change.Removes <= change.Adds {
-					delete(c.pendingFeedShrinks, id)
 					return nil
 				}
 				before, err := ownerCount(id)
@@ -928,8 +927,6 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			if !opened {
 				_ = body.Close()
 			}
-		default:
-			delete(c.pendingFeedShrinks, id)
 		}
 		if err != nil {
 			if ctxErr := c.refreshContext.Err(); ctxErr != nil {
