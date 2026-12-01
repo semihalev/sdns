@@ -1009,15 +1009,13 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 	for _, tc := range []struct {
 		name, file string
 		data       []byte
-		uris       []string
 	}{
-		{"version", compactManifestName, old, nil},
-		{"missing slice", compactManifestName, missingSlice, nil},
-		{"legacy envelope", compactManifestName, []byte(`{"Base":"snapshot","Sources":{}}`), nil},
-		{"duplicate field", compactManifestName, append([]byte(`{"Journal":"other",`), original[1:]...), nil},
-		{"duplicate rolling field", compactManifestName, bytes.Replace(original, []byte(`"Rolling":{`), []byte(`"Rolling":{"version":0,`), 1), nil},
-		{"changed feeds", compactManifestName, original, []string{"http://127.0.0.1:1/new"}},
-		{"legacy codec marker", "codec", []byte("legacy"), nil},
+		{"version", compactManifestName, old},
+		{"missing slice", compactManifestName, missingSlice},
+		{"legacy envelope", compactManifestName, []byte(`{"Base":"snapshot","Sources":{}}`)},
+		{"duplicate field", compactManifestName, append([]byte(`{"Journal":"other",`), original[1:]...)},
+		{"duplicate rolling field", compactManifestName, bytes.Replace(original, []byte(`"Rolling":{`), []byte(`"Rolling":{"version":0,`), 1)},
+		{"legacy codec marker", "codec", []byte("legacy")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.file != compactManifestName {
@@ -1029,9 +1027,7 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 			if err := os.WriteFile(fixture, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			settings := *cfg
-			settings.BlockLists = tc.uris
-			candidate := &BlockList{cfg: &settings, w: make(map[string]bool)}
+			candidate := &BlockList{cfg: cfg}
 			if _, err := candidate.initCompact(compactTestAdmission()); err == nil {
 				_ = candidate.Close()
 				t.Fatal("incompatible state accepted")
@@ -1043,6 +1039,94 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 				t.Fatalf("incompatible startup modified manifest: %v", err)
 			}
 		})
+	}
+}
+
+func TestCompactRestartWithChangedFeedOwners(t *testing.T) {
+	cfg := compactConfig(t)
+	writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+	var newRequests atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/keep":
+			w.Header().Set("ETag", `"kept"`)
+			if r.Header.Get("If-None-Match") == `"kept"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_, _ = io.WriteString(w, "kept.test\nshared.test\nremoved-by-api.test\n")
+		case "/remove":
+			_, _ = io.WriteString(w, "removed-feed.test\nshared.test\n")
+		case "/add":
+			newRequests.Add(1)
+			_, _ = io.WriteString(w, "new-feed.test\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer feed.Close()
+	cfg.BlockLists = []string{feed.URL + "/keep", feed.URL + "/remove"}
+	b := compactFixture(t, cfg)
+	if !b.Set("api.test") || !b.Remove("removed-by-api.test") {
+		t.Fatal("could not make API edits")
+	}
+	if err := foldCompactEdits(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cfg.BlocklistCompactDir, compactLockName)); err != nil {
+		t.Fatal(err)
+	}
+
+	next := *cfg
+	next.BlockLists = []string{feed.URL + "/keep", feed.URL + "/add"}
+	admission := compactTestAdmission()
+	ampleDisk := admission.disk
+	refused := true
+	admission.disk = func(stage string) (compactAdmissionDisk, error) {
+		if !refused {
+			return ampleDisk(stage)
+		}
+		return compactAdmissionDisk{capacity: 128 << 20, block: 4096}, nil
+	}
+	fallback := &BlockList{cfg: &next}
+	if _, err := fallback.initCompact(admission); err != nil {
+		t.Fatalf("owner rebuild refusal stopped startup: %v", err)
+	}
+	t.Cleanup(func() { _ = fallback.Close() })
+	rollingExpect(t, fallback, true, "kept.test", "shared.test", "local.test", "api.test", "removed-feed.test")
+	rollingExpect(t, fallback, false, "removed-by-api.test", "new-feed.test")
+	refused = false
+	writeCompactLocal(t, next.BlockListDir, "local-after-start.test\n")
+	if err := fallback.refreshCompact(true); err != nil {
+		t.Fatalf("local update after deferred migration: %v", err)
+	}
+	rollingExpect(t, fallback, true, "local-after-start.test", "removed-feed.test")
+	rollingExpect(t, fallback, false, "local.test", "new-feed.test")
+	if err := fallback.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated := compactFixture(t, &next)
+	rollingExpect(t, migrated, true, "kept.test", "shared.test", "local-after-start.test", "api.test")
+	rollingExpect(t, migrated, false, "removed-by-api.test", "removed-feed.test", "new-feed.test")
+	if newRequests.Load() != 0 {
+		t.Fatal("startup fetched the new feed")
+	}
+	if metadata := migrated.compact.manifest.RollingSourceMetadata[compactSourceID(feed.URL+"/keep")]; metadata.ETag != `"kept"` {
+		t.Errorf("kept feed lost its validator: %q", metadata.ETag)
+	}
+	if err := migrated.refreshCompact(true); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, migrated, true, "new-feed.test")
+	if !migrated.Set("after-restart.test") {
+		t.Fatal("API addition after owner rebuild failed")
+	}
+	if err := foldCompactEdits(migrated); err != nil {
+		t.Fatalf("API fold after owner rebuild: %v", err)
 	}
 }
 

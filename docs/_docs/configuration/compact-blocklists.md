@@ -41,8 +41,10 @@ Only one sdns process may use the directory; it holds an exclusive lock.
 Allow disk space for the active policy, the last durable checkpoint, a
 replacement and temporary sort or diff files. Incompatible or invalid
 checkpoints stop startup rather than being overwritten. Use a fresh directory
-if the format or the set of feed URLs changes; keep the previous directory if
-you need to go back.
+if the format changes. If feed URLs change, restart to rebuild the checkpoint
+while keeping API edits, local rules and cached rules from feeds still
+configured. If rebuilding fails, sdns serves the old feed policy and pauses
+feed updates until a restart can rebuild the checkpoint.
 
 ## Feed and local updates
 
@@ -101,8 +103,9 @@ individually.
 
 ## Checkpoints and recovery
 
-First install waits for a durable checkpoint before serving. Later changes
-can serve before they are checkpointed. The first uncheckpointed manifest
+First install and startup rebuilds after a change to feed URLs wait for a
+durable checkpoint before replacing the policy. Later changes can serve
+before they are checkpointed. The first uncheckpointed manifest
 change, including a metadata-only change, starts the window. Later changes
 do not extend its deadline. The window is not a guarantee that the checkpoint
 will finish by then. A recoverable write
