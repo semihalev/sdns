@@ -43,15 +43,24 @@ func compactTestAdmission() compactAdmissionObserver {
 	}
 }
 
-// Construct synchronously: tests explicitly drive refreshes and avoid a
-// background updater outliving the temporary directory.
+// Tests drive refreshes directly. Seed and checkpoint configured feed fixtures
+// on first install so tests that exercise an existing policy start with one.
 func compactFixture(t testing.TB, cfg *config.Config) *BlockList {
 	t.Helper()
 	b := &BlockList{cfg: cfg, w: map[string]bool{}}
-	if _, err := b.initCompact(compactTestAdmission()); err != nil {
+	installed, err := b.initCompact(compactTestAdmission())
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
+	if installed && len(cfg.BlockLists) != 0 {
+		if err := b.refreshCompact(true); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.compact.checkpointCompact(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return b
 }
 func reopenCompactFixture(t testing.TB, b *BlockList) *BlockList {
@@ -785,6 +794,7 @@ func TestRollingInterruptedPublication(t *testing.T) {
 	cfg.Blocklist = []string{"configured.test"}
 	b := compactFixture(t, cfg)
 	c := b.compact
+	initial := c.durable.manifest.Rolling.Sequence
 	if err := b.refreshCompact(true); err != nil {
 		t.Fatal(err)
 	}
@@ -793,7 +803,7 @@ func TestRollingInterruptedPublication(t *testing.T) {
 	if err := c.checkpointCompact(); !errors.Is(err, injected) {
 		t.Fatalf("checkpoint before rename = %v", err)
 	}
-	if durable, err := readCompactManifest(c.dir); err != nil || durable.Rolling.Sequence != 0 {
+	if durable, err := readCompactManifest(c.dir); err != nil || durable.Rolling.Sequence != initial {
 		t.Fatalf("checkpoint switched before syncing files: %v", err)
 	}
 	c.syncBeforeRename = nil
@@ -1142,15 +1152,13 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 	for _, tc := range []struct {
 		name, file string
 		data       []byte
-		uris       []string
 	}{
-		{"version", compactManifestName, old, nil},
-		{"missing slice", compactManifestName, missingSlice, nil},
-		{"legacy envelope", compactManifestName, []byte(`{"Base":"snapshot","Sources":{}}`), nil},
-		{"duplicate field", compactManifestName, append([]byte(`{"Journal":"other",`), original[1:]...), nil},
-		{"duplicate rolling field", compactManifestName, bytes.Replace(original, []byte(`"Rolling":{`), []byte(`"Rolling":{"version":0,`), 1), nil},
-		{"changed feeds", compactManifestName, original, []string{"http://127.0.0.1:1/new"}},
-		{"legacy codec marker", "codec", []byte("legacy"), nil},
+		{"version", compactManifestName, old},
+		{"missing slice", compactManifestName, missingSlice},
+		{"legacy envelope", compactManifestName, []byte(`{"Base":"snapshot","Sources":{}}`)},
+		{"duplicate field", compactManifestName, append([]byte(`{"Journal":"other",`), original[1:]...)},
+		{"duplicate rolling field", compactManifestName, bytes.Replace(original, []byte(`"Rolling":{`), []byte(`"Rolling":{"version":0,`), 1)},
+		{"legacy codec marker", "codec", []byte("legacy")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.file != compactManifestName {
@@ -1162,9 +1170,7 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 			if err := os.WriteFile(fixture, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			settings := *cfg
-			settings.BlockLists = tc.uris
-			candidate := &BlockList{cfg: &settings, w: make(map[string]bool)}
+			candidate := &BlockList{cfg: cfg}
 			if _, err := candidate.initCompact(compactTestAdmission()); err == nil {
 				_ = candidate.Close()
 				t.Fatal("incompatible state accepted")
@@ -1176,6 +1182,94 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 				t.Fatalf("incompatible startup modified manifest: %v", err)
 			}
 		})
+	}
+}
+
+func TestCompactRestartWithChangedFeedOwners(t *testing.T) {
+	cfg := compactConfig(t)
+	writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+	var newRequests atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/keep":
+			w.Header().Set("ETag", `"kept"`)
+			if r.Header.Get("If-None-Match") == `"kept"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_, _ = io.WriteString(w, "kept.test\nshared.test\nremoved-by-api.test\n")
+		case "/remove":
+			_, _ = io.WriteString(w, "removed-feed.test\nshared.test\n")
+		case "/add":
+			newRequests.Add(1)
+			_, _ = io.WriteString(w, "new-feed.test\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer feed.Close()
+	cfg.BlockLists = []string{feed.URL + "/keep", feed.URL + "/remove"}
+	b := compactFixture(t, cfg)
+	if !b.Set("api.test") || !b.Remove("removed-by-api.test") {
+		t.Fatal("could not make API edits")
+	}
+	if err := foldCompactEdits(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(cfg.BlocklistCompactDir, compactLockName)); err != nil {
+		t.Fatal(err)
+	}
+
+	next := *cfg
+	next.BlockLists = []string{feed.URL + "/keep", feed.URL + "/add"}
+	admission := compactTestAdmission()
+	ampleDisk := admission.disk
+	refused := true
+	admission.disk = func(stage string) (compactAdmissionDisk, error) {
+		if !refused {
+			return ampleDisk(stage)
+		}
+		return compactAdmissionDisk{capacity: 128 << 20, block: 4096}, nil
+	}
+	fallback := &BlockList{cfg: &next}
+	if _, err := fallback.initCompact(admission); err != nil {
+		t.Fatalf("owner rebuild refusal stopped startup: %v", err)
+	}
+	t.Cleanup(func() { _ = fallback.Close() })
+	rollingExpect(t, fallback, true, "kept.test", "shared.test", "local.test", "api.test", "removed-feed.test")
+	rollingExpect(t, fallback, false, "removed-by-api.test", "new-feed.test")
+	refused = false
+	writeCompactLocal(t, next.BlockListDir, "local-after-start.test\n")
+	if err := fallback.refreshCompact(true); err != nil {
+		t.Fatalf("local update after deferred migration: %v", err)
+	}
+	rollingExpect(t, fallback, true, "local-after-start.test", "removed-feed.test")
+	rollingExpect(t, fallback, false, "local.test", "new-feed.test")
+	if err := fallback.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated := compactFixture(t, &next)
+	rollingExpect(t, migrated, true, "kept.test", "shared.test", "local-after-start.test", "api.test")
+	rollingExpect(t, migrated, false, "removed-by-api.test", "removed-feed.test", "new-feed.test")
+	if newRequests.Load() != 0 {
+		t.Fatal("startup fetched the new feed")
+	}
+	if metadata := migrated.compact.manifest.RollingSourceMetadata[compactSourceID(feed.URL+"/keep")]; metadata.ETag != `"kept"` {
+		t.Errorf("kept feed lost its validator: %q", metadata.ETag)
+	}
+	if err := migrated.refreshCompact(true); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, migrated, true, "new-feed.test")
+	if !migrated.Set("after-restart.test") {
+		t.Fatal("API addition after owner rebuild failed")
+	}
+	if err := foldCompactEdits(migrated); err != nil {
+		t.Fatalf("API fold after owner rebuild: %v", err)
 	}
 }
 
@@ -1199,6 +1293,49 @@ func TestCompactReloadSwapsAllowlistAndKeepsPriorDenies(t *testing.T) {
 	rollingExpect(t, b, false, "masked.test", "old.test")
 }
 
+func TestCompactColdStartRetriesUnavailableFeed(t *testing.T) {
+	cfg := compactConfig(t)
+	cfg.Blocklist = []string{"configured.test"}
+	cfg.BlocklistCheckpointWindow.Duration = 0
+	writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+	var requests atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, "remote.test\n")
+	}))
+	defer feed.Close()
+	cfg.BlockLists = []string{feed.URL}
+	b := &BlockList{cfg: cfg, nullroute: net.IPv4zero}
+	_, err := b.initCompact(compactTestAdmission())
+	if err != nil {
+		t.Fatalf("startup with unavailable feed: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("startup made %d feed requests", n)
+	}
+	for _, name := range []string{"local.test.", "configured.test."} {
+		w := mock.NewWriter("udp", "192.0.2.1:40000")
+		ch := middleware.NewChain([]middleware.Handler{b, passOn})
+		ch.ResetWire(w, wireRequest(t, name, dns.TypeA))
+		ch.Next(t.Context())
+		if !w.Written() {
+			t.Errorf("startup did not block %s", name)
+		}
+	}
+	rollingExpect(t, b, false, "remote.test")
+	committed := make(chan struct{}, 1)
+	b.compact.syncDirectory = notifyCompactCommit(committed)
+	b.startCompactWorkers()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	awaitCompactTest(t, ctx, committed, "first successful feed fetch")
+	rollingExpect(t, b, true, "remote.test")
+}
+
 func TestCompactShutdownCancelsFeedWithoutUnmapping(t *testing.T) {
 	var calls atomic.Int32
 	started, canceled := make(chan struct{}), make(chan struct{})
@@ -1218,9 +1355,8 @@ func TestCompactShutdownCancelsFeedWithoutUnmapping(t *testing.T) {
 	defer feed.Close()
 	cfg := compactConfig(t)
 	cfg.BlockLists = []string{feed.URL}
-	cfg.BlocklistRefreshInterval.Duration = time.Millisecond
 	b := compactFixture(t, cfg)
-	b.startCompactWorkers(true)
+	b.startCompactWorkers()
 	defer b.compact.cancelRefresh()
 	rollingExpect(t, b, true, "durable.test")
 	select {
@@ -1254,7 +1390,7 @@ func TestCompactUncertainCommitStopsWorkers(t *testing.T) {
 	defer feed.Close()
 	cfg.BlockLists = []string{feed.URL}
 	b := compactFixture(t, cfg)
-	b.startCompactWorkers(true)
+	b.startCompactWorkers()
 	c := b.compact
 	_ = c.disableCompactWrites(errCompactUncertainCommit)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -2221,15 +2357,18 @@ func TestCompactFeedErrorRedactsMalformedRedirect(t *testing.T) {
 	defer server.Close()
 	uri := server.URL + "?token=" + secret
 	cfg.BlockLists = []string{uri}
-	b := &BlockList{cfg: cfg, w: map[string]bool{}}
-	_, err := b.initCompact(compactTestAdmission())
+	b := &BlockList{cfg: cfg}
+	if _, err := b.initCompact(compactTestAdmission()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	err := b.refreshCompact(true)
 	if err == nil {
-		_ = b.Close()
-		t.Fatal("compact startup accepted a malformed feed redirect")
+		t.Fatal("compact refresh accepted a malformed feed redirect")
 	}
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) || !strings.Contains(urlErr.Err.Error(), secret) {
-		t.Fatalf("compact startup did not retain the underlying redirect error: %v", err)
+		t.Fatalf("compact refresh did not retain the underlying redirect error: %v", err)
 	}
 	if got, want := err.Error(), "blocklists[1] "+strings.TrimPrefix(server.URL, "http://")+": feed request failed"; strings.Contains(got, secret) || !strings.Contains(got, want) {
 		t.Fatalf("redacted redirect error = %q; want %q without the token", got, want)

@@ -26,7 +26,7 @@ blocklist_compact = true
 |---|---|---|
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
-| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. There is no periodic pass without remote URLs. |
+| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A failed pass is retried sooner, after one second at first and then at doubling delays up to an hour. There is no periodic pass without remote URLs. |
 | `blocklist_checkpoint_window` | `"24h"` when enabled | Time before capturing uncheckpointed policy. Explicit `"0s"` makes it eligible for capture immediately; disk I/O still runs in the background. |
 
 Both durations must be nonnegative, and positive values require compact mode.
@@ -41,8 +41,10 @@ Only one sdns process may use the directory; it holds an exclusive lock.
 Allow disk space for the active policy, the last durable checkpoint, a
 replacement and temporary sort or diff files. Incompatible or invalid
 checkpoints stop startup rather than being overwritten. Use a fresh directory
-if the format or the set of feed URLs changes; keep the previous directory if
-you need to go back.
+if the format changes. If feed URLs change, restart to rebuild the checkpoint
+while keeping API edits, local rules and cached rules from feeds still
+configured. If rebuilding fails, sdns serves the old feed policy and pauses
+feed updates until a restart can rebuild the checkpoint.
 
 ## Feed and local updates
 
@@ -60,10 +62,10 @@ Old copies saved by the map backend count as local rules too. Check for them
 before switching, or they can keep blocking entries that the remote feed has
 removed.
 
-The first install needs every configured feed. On later starts sdns opens the
-checkpoint without downloading feeds first, checks for local changes, and
-refreshes cached feeds in the background. A feed fetched during first install
-is skipped on that first background pass. Later passes also check local files.
+First install serves local and configured rules while remote feeds are
+downloaded in the background. On later starts sdns opens the checkpoint
+without downloading feeds first, checks for local changes, and refreshes
+cached feeds in the background. Later passes also check local files.
 A `304 Not Modified` response reuses existing rules; a downloaded feed with the
 same parsed rules leaves the policy files alone, though HTTP validators may
 still be checkpointed. An ordinary change writes a segment and folds part of
@@ -107,8 +109,9 @@ syncs the new files individually.
 
 ## Checkpoints and recovery
 
-First install waits for a durable checkpoint before serving. Later changes
-can serve before they are checkpointed. The first uncheckpointed manifest
+First install and startup rebuilds after a change to feed URLs wait for a
+durable checkpoint before replacing the policy. Later changes can serve
+before they are checkpointed. The first uncheckpointed manifest
 change, including a metadata-only change, starts the window. Later changes
 do not extend its deadline. The window is not a guarantee that the checkpoint
 will finish by then. A recoverable write

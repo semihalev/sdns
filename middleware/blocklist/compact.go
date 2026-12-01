@@ -87,13 +87,13 @@ var (
 	compactPolicyDisk        func(string) (compactAdmissionDisk, error)
 )
 
-func (b *BlockList) startCompactWorkers(installed bool) {
+func (b *BlockList) startCompactWorkers() {
 	c := b.compact
 	c.workersDone = make(chan struct{})
 	var checkpoints sync.WaitGroup
 	checkpoints.Go(b.runCompactCheckpointsAndFolds)
 	go func() {
-		b.runCompactRefresh(!installed)
+		b.runCompactRefresh()
 		checkpoints.Wait()
 		close(c.workersDone)
 	}()
@@ -140,7 +140,7 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 			return false, readErr
 		}
 		if readErr == nil {
-			if err := c.checkRollingManifest(manifest, b.cfg.BlockLists); err != nil {
+			if err := c.checkRollingManifest(manifest); err != nil {
 				return false, err
 			}
 		}
@@ -156,7 +156,7 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 	manifest, err := readCompactManifest(dir)
 	switch {
 	case err == nil:
-		if err = c.restoreCompactCheckpoint(manifest, b.cfg.BlockLists); err != nil {
+		if err = c.restoreCompactCheckpoint(manifest); err != nil {
 			return false, err
 		}
 	case !os.IsNotExist(err):
@@ -191,7 +191,16 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 		}
 	} else {
 		c.length = c.countLive(c.base, c.manifest.Rolling.Count, c.configured)
-		if refreshErr := b.refreshRolling(false); refreshErr != nil {
+		if !slices.Equal(c.manifest.Rolling.Owners, compactRollingOwners(b.cfg.BlockLists)) {
+			available, workspace, rebuildErr := c.admitRolling(admitInstall, "rebuild")
+			if rebuildErr == nil {
+				rebuildErr = b.buildRolling(false, available, workspace)
+				c.sweepCompactFiles("rebuild", nil)
+			}
+			if rebuildErr != nil {
+				zlog.Warn("Compact blocklist feed rebuild deferred until restart; serving cached feeds", "error", rebuildErr.Error())
+			}
+		} else if refreshErr := b.refreshRolling(false); refreshErr != nil {
 			c.logRefreshFailure(refreshErr)
 		}
 	}
@@ -200,8 +209,8 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 	return installed, nil
 }
 
-func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest, uris []string) error {
-	if err := c.checkRollingManifest(manifest, uris); err != nil {
+func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest) error {
+	if err := c.checkRollingManifest(manifest); err != nil {
 		return err
 	}
 	for id, meta := range manifest.RollingSourceMetadata {
@@ -213,7 +222,8 @@ func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest, uris
 	if _, _, err := c.admitRolling(admitRestart, "restart"); err != nil {
 		return err
 	}
-	base, err := compactset.OpenRolling(c.refreshContext, c.rollingOptions(uris), *manifest.Rolling)
+	opt := compactset.RollingOptions{Dir: c.dir, Owners: manifest.Rolling.Owners}
+	base, err := compactset.OpenRolling(c.refreshContext, opt, *manifest.Rolling)
 	if err != nil {
 		return fmt.Errorf("open compact rolling policy: %w", err)
 	}

@@ -30,37 +30,54 @@ import (
 	"github.com/semihalev/zlog/v2"
 )
 
-func (b *BlockList) runCompactRefresh(refreshRemote bool) {
+func (b *BlockList) runCompactRefresh() {
 	c := b.compact
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	interval := b.cfg.BlocklistRefreshInterval.Duration
+	retry := time.Second
 	for {
+		var err error
 		select {
 		case <-timer.C:
-			if err := b.refreshCompact(refreshRemote); err != nil && !onlyCompactFeedFailures(err) &&
+			err = b.refreshCompact(true)
+			if err != nil && !onlyCompactFeedFailures(err) &&
 				(c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
 				c.logRefreshFailure(err)
 			}
-			refreshRemote = true
 		case <-c.refreshContext.Done():
 			return
 		}
 		if len(b.cfg.BlockLists) == 0 {
 			return
 		}
-		if interval <= 0 {
-			c.mu.Lock()
-			pending := len(c.pendingFeedShrinks) != 0 && !c.closed && c.writeError() == nil
-			c.mu.Unlock()
-			if !pending {
-				return
-			}
-			timer.Reset(time.Minute)
-			continue
-		}
+		c.mu.Lock()
+		writable := !c.closed && c.writeError() == nil
+		pending := len(c.pendingFeedShrinks) != 0
+		c.mu.Unlock()
 		// Wait after each pass rather than queueing overlapping refreshes.
-		timer.Reset(interval)
+		wait := interval
+		switch {
+		case !writable:
+		case pending:
+			// A reduced feed needs a later pass to confirm it, and not one
+			// so soon that it reads the same half-written file.
+			wait = max(wait, time.Minute)
+		case err != nil:
+			// The system resolver can be this server, whose listeners may not
+			// have started during the first pass, so a failed pass is retried
+			// sooner than the interval.
+			if wait <= 0 || retry < wait {
+				wait = retry
+			}
+			retry = min(2*retry, time.Hour)
+		default:
+			retry = time.Second
+		}
+		if wait <= 0 {
+			return
+		}
+		timer.Reset(wait)
 	}
 }
 

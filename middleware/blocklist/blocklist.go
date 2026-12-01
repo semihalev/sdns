@@ -115,14 +115,9 @@ type blockSnapshot struct {
 
 // New returns a new BlockList.
 //
-// Configured whitelist/blocklist entries and existing local
-// blocklist files are loaded synchronously so filtering is
-// active as soon as New returns. Remote blocklist refresh
-// runs asynchronously, a slow or unreachable source used to
-// leave ServeDNS with empty maps for the entire HTTP timeout
-// window even when local files were available. Compact mode installs the initial
-// policy, including remote feeds, synchronously. On warm startup it opens the
-// last durable policy before polling remote feeds in the background.
+// Configured rules and existing local blocklist files are loaded before New
+// returns. Compact mode also opens any durable feed rules. Both backends
+// download remote feeds in the background.
 func New(cfg *config.Config) *BlockList {
 	b := &BlockList{
 		nullroute:  net.ParseIP(cfg.Nullroute),
@@ -130,10 +125,8 @@ func New(cfg *config.Config) *BlockList {
 		cfg:        cfg,
 	}
 
-	var installed bool
 	if cfg.BlocklistCompact {
-		var err error
-		if installed, err = b.initCompact(compactAdmissionObserver{}); err != nil {
+		if _, err := b.initCompact(compactAdmissionObserver{}); err != nil {
 			zlog.Fatal("Initialize compact blocklist failed", zlog.String("error", err.Error()))
 		}
 	} else {
@@ -146,7 +139,7 @@ func New(cfg *config.Config) *BlockList {
 	length := b.Length
 	blocklistLen.Store(&length)
 	if b.compact != nil {
-		b.startCompactWorkers(installed)
+		b.startCompactWorkers()
 	} else {
 		go b.refreshRemote()
 	}

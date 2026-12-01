@@ -82,10 +82,12 @@ func (c *compactManager) captureActive() *compactCheckpoint {
 // than editing them, so a checkpoint can pin a manifest without copying.
 func (b *BlockList) publishCompactRevision(m compactManifest, set *compactset.Rolling) error {
 	c := b.compact
-	// Cold install awaits durability before the manager becomes accessible.
-	first := c.durable.manifest.Rolling == nil
-	metadataOnly := m.Rolling == c.manifest.Rolling
-	if first {
+	// Both startup builds await durability. API folds reopen the durable
+	// policy using the active owner's layout, so they must agree.
+	oldRolling := c.manifest.Rolling
+	metadataOnly := m.Rolling == oldRolling
+	checkpointNow := oldRolling == nil || (!metadataOnly && !slices.Equal(oldRolling.Owners, m.Rolling.Owners))
+	if checkpointNow {
 		m.ActivatedAt = time.Now()
 		if err := c.writeCompactManifest(m); err != nil {
 			return err
@@ -122,17 +124,17 @@ func (b *BlockList) publishCompactRevision(m compactManifest, set *compactset.Ro
 		c.base, c.length = set, length
 		b.mu.Unlock()
 	}
-	if !first && !metadataOnly {
+	if !checkpointNow && !metadataOnly {
 		m.ActivatedAt = now
 	}
 	previous := c.manifest
 	// Keep the expired view open until captured, without blocking queries.
-	if !first && c.readyCheckpoint == nil && !c.checkpointDeadline.IsZero() && !now.Before(c.checkpointDeadline) {
+	if !checkpointNow && c.readyCheckpoint == nil && !c.checkpointDeadline.IsZero() && !now.Before(c.checkpointDeadline) {
 		c.readyCheckpoint = &compactCheckpoint{manifest: previous, files: compactRollingFiles(old)}
 		c.checkpointDeadline = time.Time{}
 	}
 	c.manifest = m
-	if !first && c.checkpointDeadline.IsZero() {
+	if !checkpointNow && c.checkpointDeadline.IsZero() {
 		c.checkpointDeadline = now.Add(c.checkpointWindow)
 		c.wakeCheckpoint()
 	}
@@ -145,7 +147,7 @@ func (b *BlockList) publishCompactRevision(m compactManifest, set *compactset.Ro
 	if !metadataOnly {
 		active, durable := c.compactPolicyAges()
 		zlog.Info("Compact blocklist policy activated", "active_policy_age", active.String(), "last_durable_policy_age", durable.String())
-		if first {
+		if checkpointNow {
 			zlog.Info("Compact blocklist checkpoint complete", "active_policy_age", active.String(), "last_durable_policy_age", durable.String())
 		}
 	}
@@ -531,8 +533,6 @@ const (
 
 const compactAPIRemoveBit uint64 = 1 << compactAPIRemoveSlot
 
-var errCompactFeedOwners = errors.New("compact rolling owners do not match configured feeds")
-
 type compactRollingSourceMetadata struct {
 	ETag         string `json:",omitempty"`
 	LastModified string `json:",omitempty"`
@@ -552,7 +552,7 @@ func (c *compactManager) rollingOptions(uris []string) compactset.RollingOptions
 	return compactset.RollingOptions{Dir: c.dir, Owners: compactRollingOwners(uris)}
 }
 
-func (c *compactManager) checkRollingManifest(m compactManifest, uris []string) (err error) {
+func (c *compactManager) checkRollingManifest(m compactManifest) (err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("manifest %q: %w", filepath.Join(c.dir, compactManifestName), err)
@@ -566,13 +566,18 @@ func (c *compactManager) checkRollingManifest(m compactManifest, uris []string) 
 	_, _, validJournal := compactJournalGeneration(m.Journal)
 	if m.Rolling == nil ||
 		len(m.RollingLocalSHA) != sha256.Size*2 || !compactLowerHex(m.RollingLocalSHA) ||
-		!validJournal || len(m.RollingSourceMetadata) != len(m.Rolling.Owners)-compactReservedOwners {
+		!validJournal || len(m.Rolling.Owners) != compactReservedOwners+len(m.RollingSourceMetadata) {
 		return fmt.Errorf("incompatible compact rolling state")
 	}
-	if !slices.Equal(compactRollingOwners(uris), m.Rolling.Owners) {
-		return errCompactFeedOwners
+	owners := m.Rolling.Owners
+	if len(owners) > 64 || !slices.Equal(owners[:compactReservedOwners], []string{compactAPIAdd, compactAPIRemove, compactRollingLocalOwner}) {
+		return fmt.Errorf("invalid compact rolling owner layout")
 	}
-	for _, id := range m.Rolling.Owners[compactReservedOwners:] {
+	feeds := owners[compactReservedOwners:]
+	for i, id := range feeds {
+		if len(id) != sha256.Size*2 || !compactLowerHex(id) || i != 0 && feeds[i-1] >= id {
+			return fmt.Errorf("invalid compact rolling feed owner")
+		}
 		if _, ok := m.RollingSourceMetadata[id]; !ok {
 			return fmt.Errorf("invalid compact rolling source metadata for %s", id)
 		}
@@ -651,6 +656,9 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	var feedURI, feedID string
 	var digest hash.Hash
 	stored := func(id string) (io.ReadCloser, error) {
+		if previous == nil || !slices.Contains(previous.Owners, id) {
+			return io.NopCloser(strings.NewReader("")), nil
+		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
 		}), nil
@@ -688,7 +696,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		id := compactSourceID(uri)
 		owners[id] = func() (io.ReadCloser, error) {
 			next := c.manifest.RollingSourceMetadata[id]
-			if current != nil && !refreshRemote {
+			if !refreshRemote {
 				metadata[id] = next
 				return stored(id)
 			}
@@ -765,6 +773,12 @@ func (b *BlockList) refreshRolling(refreshRemote bool) (err error) {
 		}()
 	}
 	c.retryCompactCleanup()
+	// A refused startup migration leaves the old feeds in place. Apply local
+	// deltas without trying to fetch or rebuild against the new owners.
+	if !slices.Equal(c.manifest.Rolling.Owners, compactRollingOwners(b.cfg.BlockLists)) {
+		_, err := b.refreshRollingDelta(nil)
+		return err
+	}
 	failedLocalWorkspace, err := b.refreshRollingDelta(uris)
 	localExhausted := failedLocalWorkspace != 0 && errors.Is(err, errCompactFeedWorking)
 	if !localExhausted && !errors.Is(err, errRollingRAM) && !errors.Is(err, errRollingChurn) {
