@@ -40,6 +40,7 @@ type Config struct {
 	BlocklistCompactDir string `toml:"blocklist_compact_dir"`
 
 	// BlocklistRefreshInterval is the delay between compact refresh passes.
+	// A positive interval must be at least one minute.
 	BlocklistRefreshInterval Duration `toml:"blocklist_refresh_interval"`
 
 	// BlocklistCheckpointWindow delays checkpoint capture after activation.
@@ -989,7 +990,8 @@ blocklistdir = ""
 blocklist_compact = false
 # Persistent store path; defaults to <directory>/blocklist-compact, separate from blocklistdir.
 blocklist_compact_dir = ""
-# Compact feed refresh delay between passes; zero fetches only at startup.
+# Compact feed refresh delay between passes; zero limits refresh to startup.
+# A positive interval must be at least one minute.
 blocklist_refresh_interval = "0s"
 # Compact checkpoint delay; omitted defaults to 24h. Zero makes capture eligible
 # immediately; checkpointing remains asynchronous.

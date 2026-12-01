@@ -71,7 +71,7 @@ The page that explains each top-level key is listed under
 | `blocklistdir` | `""` | Deprecated; defaults to `blacklists/` under `directory`. Compact mode treats its files as local inputs |
 | `blocklist_compact` | `false` | Use the persistent, disk-backed blocklist on Linux or Darwin; restart required |
 | `blocklist_compact_dir` | `""` | Compact index directory; empty uses `<directory>/blocklist-compact`. Must not overlap `blocklistdir`; restart required |
-| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup; a positive duration waits this long after each pass. Periodic refresh requires remote URLs. Must be nonnegative; a positive value requires compact mode. Restart required |
+| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup; a positive duration waits this long after each pass. Periodic refresh requires remote URLs. Must be nonnegative; a positive value requires compact mode and must be at least one minute. Restart required |
 | `blocklist_checkpoint_window` | *(commented)* | Compact mode defaults to `"24h"` when omitted; `"0s"` makes uncheckpointed policy eligible for capture immediately. Must be nonnegative; a positive value requires compact mode. Restart required |
 | `blocklist` | `[]` | Manually blocked names |
 | `whitelist` | `[]` | Names the blocklist never blocks; RPZ policy still applies to them |

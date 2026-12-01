@@ -89,6 +89,7 @@ not a surviving parent rule or independently stored child rules.
 On Linux, memory checks use `MemAvailable` or the tightest remaining memory
 under applicable cgroup v2 limits, including ancestors visible through the
 cgroup mount, whichever is smaller.
+Clean inactive file cache counted against a cgroup limit is treated as available.
 If the cgroup mount is absent or is not v2, or permissions prevent probing its
 limits, only `MemAvailable` applies.
 The checks estimate memory to prepare the update and reopen it later. They do
@@ -115,17 +116,19 @@ durable checkpoint before replacing the policy. Later changes can serve
 before they are checkpointed. The first uncheckpointed manifest
 change, including a metadata-only change, starts the window. Later changes
 do not extend its deadline. The window is not a guarantee that the checkpoint
-will finish by then. A recoverable write
-failure leaves the previous checkpoint in place and is retried. An uncertain
-manifest replacement stops policy writes until restart.
+will finish by then. A recoverable write failure leaves the previous checkpoint
+in place. Failed checkpoint writes and API folds each retry after one second,
+doubling up to five minutes, independently of the checkpoint window. An
+uncertain manifest replacement stops policy writes until restart.
 
 Offline restart verifies the checkpoint's files and rolling key count before
 serving. An interruption during publication may leave the previous or the new
 complete policy; changes that only went live can be lost. An interrupted
-first install with no checkpoint still needs its inputs. Acknowledged API edits
-are synced to a journal. Refresh or checkpoint completion, or a growing
-pending batch, requests a background fold. Startup replays only unfolded edits,
-truncates an unterminated final record, and rejects malformed complete records.
+first install with no checkpoint needs only local and configured rules.
+Acknowledged API edits are synced to a journal. Refresh or checkpoint
+completion, or a growing pending batch, requests a background fold. Startup
+replays only unfolded edits, truncates an unterminated final record, and rejects
+malformed complete records.
 Shutdown does not flush pending feed revisions.
 
 ## Switching backends
