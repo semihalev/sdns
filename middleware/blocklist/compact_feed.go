@@ -29,18 +29,27 @@ import (
 	"github.com/semihalev/zlog/v2"
 )
 
-func (b *BlockList) runCompactRefresh(refreshRemote bool) {
+func (b *BlockList) runCompactRefresh() {
 	c := b.compact
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	interval := b.cfg.BlocklistRefreshInterval.Duration
+	retry := time.Second
 	for {
 		select {
 		case <-timer.C:
-			if err := b.refreshCompact(refreshRemote); err != nil && (c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
+			err := b.refreshCompact(true)
+			if err != nil && (c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
 				c.logRefreshFailure(err)
 			}
-			refreshRemote = true
+			// The system resolver can be this server, whose listeners may not
+			// have started during the first pass. Without periodic refreshes,
+			// retry the startup pass until it succeeds or the server closes.
+			if err != nil && interval <= 0 && len(b.cfg.BlockLists) != 0 && c.refreshContext.Err() == nil {
+				timer.Reset(retry)
+				retry = min(2*retry, time.Minute)
+				continue
+			}
 		case <-c.refreshContext.Done():
 			return
 		}

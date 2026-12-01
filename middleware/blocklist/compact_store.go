@@ -596,6 +596,9 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	}
 	current := c.base
 	stored := func(id string) (io.ReadCloser, error) {
+		if current == nil {
+			return io.NopCloser(strings.NewReader("")), nil
+		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
 		}), nil
@@ -607,7 +610,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		id := compactSourceID(uri)
 		owners[id] = func() (io.ReadCloser, error) {
 			next := c.manifest.RollingSourceMetadata[id]
-			if current != nil && !refreshRemote {
+			if !refreshRemote {
 				metadata[id] = next
 				return stored(id)
 			}

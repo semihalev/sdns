@@ -84,13 +84,13 @@ var (
 	compactPolicyDisk        func(string) (compactAdmissionDisk, error)
 )
 
-func (b *BlockList) startCompactWorkers(installed bool) {
+func (b *BlockList) startCompactWorkers() {
 	c := b.compact
 	c.workersDone = make(chan struct{})
 	var checkpoints sync.WaitGroup
 	checkpoints.Go(b.runCompactCheckpointsAndFolds)
 	go func() {
-		b.runCompactRefresh(!installed)
+		b.runCompactRefresh()
 		checkpoints.Wait()
 		close(c.workersDone)
 	}()

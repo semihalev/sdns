@@ -41,15 +41,24 @@ func compactTestAdmission() compactAdmissionObserver {
 	}
 }
 
-// Construct synchronously: tests explicitly drive refreshes and avoid a
-// background updater outliving the temporary directory.
+// Tests drive refreshes directly. Seed and checkpoint configured feed fixtures
+// on first install so tests that exercise an existing policy start with one.
 func compactFixture(t testing.TB, cfg *config.Config) *BlockList {
 	t.Helper()
 	b := &BlockList{cfg: cfg, w: map[string]bool{}}
-	if _, err := b.initCompact(compactTestAdmission()); err != nil {
+	installed, err := b.initCompact(compactTestAdmission())
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.Close() })
+	if installed && len(cfg.BlockLists) != 0 {
+		if err := b.refreshCompact(true); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.compact.checkpointCompact(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return b
 }
 func reopenCompactFixture(t testing.TB, b *BlockList) *BlockList {
@@ -752,6 +761,7 @@ func TestRollingInterruptedPublication(t *testing.T) {
 	cfg.Blocklist = []string{"configured.test"}
 	b := compactFixture(t, cfg)
 	c := b.compact
+	initial := c.durable.manifest.Rolling.Sequence
 	if err := b.refreshCompact(true); err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +770,7 @@ func TestRollingInterruptedPublication(t *testing.T) {
 	if err := c.checkpointCompact(); !errors.Is(err, injected) {
 		t.Fatalf("checkpoint before rename = %v", err)
 	}
-	if durable, err := readCompactManifest(c.dir); err != nil || durable.Rolling.Sequence != 0 {
+	if durable, err := readCompactManifest(c.dir); err != nil || durable.Rolling.Sequence != initial {
 		t.Fatalf("checkpoint switched before syncing files: %v", err)
 	}
 	c.syncBeforeRename = nil
@@ -1056,6 +1066,49 @@ func TestCompactReloadSwapsAllowlistAndKeepsPriorDenies(t *testing.T) {
 	rollingExpect(t, b, false, "masked.test", "old.test")
 }
 
+func TestCompactColdStartRetriesUnavailableFeed(t *testing.T) {
+	cfg := compactConfig(t)
+	cfg.Blocklist = []string{"configured.test"}
+	cfg.BlocklistCheckpointWindow.Duration = 0
+	writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+	var requests atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, "remote.test\n")
+	}))
+	defer feed.Close()
+	cfg.BlockLists = []string{feed.URL}
+	b := &BlockList{cfg: cfg, nullroute: net.IPv4zero}
+	_, err := b.initCompact(compactTestAdmission())
+	if err != nil {
+		t.Fatalf("startup with unavailable feed: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("startup made %d feed requests", n)
+	}
+	for _, name := range []string{"local.test.", "configured.test."} {
+		w := mock.NewWriter("udp", "192.0.2.1:40000")
+		ch := middleware.NewChain([]middleware.Handler{b, passOn})
+		ch.ResetWire(w, wireRequest(t, name, dns.TypeA))
+		ch.Next(t.Context())
+		if !w.Written() {
+			t.Errorf("startup did not block %s", name)
+		}
+	}
+	rollingExpect(t, b, false, "remote.test")
+	committed := make(chan struct{}, 1)
+	b.compact.syncDirectory = notifyCompactCommit(committed)
+	b.startCompactWorkers()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	awaitCompactTest(t, ctx, committed, "first successful feed fetch")
+	rollingExpect(t, b, true, "remote.test")
+}
+
 func TestCompactShutdownCancelsFeedWithoutUnmapping(t *testing.T) {
 	var calls atomic.Int32
 	started, canceled := make(chan struct{}), make(chan struct{})
@@ -1075,9 +1128,8 @@ func TestCompactShutdownCancelsFeedWithoutUnmapping(t *testing.T) {
 	defer feed.Close()
 	cfg := compactConfig(t)
 	cfg.BlockLists = []string{feed.URL}
-	cfg.BlocklistRefreshInterval.Duration = time.Millisecond
 	b := compactFixture(t, cfg)
-	b.startCompactWorkers(true)
+	b.startCompactWorkers()
 	defer b.compact.cancelRefresh()
 	rollingExpect(t, b, true, "durable.test")
 	select {
@@ -1111,7 +1163,7 @@ func TestCompactUncertainCommitStopsWorkers(t *testing.T) {
 	defer feed.Close()
 	cfg.BlockLists = []string{feed.URL}
 	b := compactFixture(t, cfg)
-	b.startCompactWorkers(true)
+	b.startCompactWorkers()
 	c := b.compact
 	_ = c.disableCompactWrites(errCompactUncertainCommit)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -2094,15 +2146,18 @@ func TestCompactFeedErrorRedactsMalformedRedirect(t *testing.T) {
 	defer server.Close()
 	uri := server.URL + "?token=" + secret
 	cfg.BlockLists = []string{uri}
-	b := &BlockList{cfg: cfg, w: map[string]bool{}}
-	_, err := b.initCompact(compactTestAdmission())
+	b := &BlockList{cfg: cfg}
+	if _, err := b.initCompact(compactTestAdmission()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	err := b.refreshCompact(true)
 	if err == nil {
-		_ = b.Close()
-		t.Fatal("compact startup accepted a malformed feed redirect")
+		t.Fatal("compact refresh accepted a malformed feed redirect")
 	}
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) || !strings.Contains(urlErr.Err.Error(), secret) {
-		t.Fatalf("compact startup did not retain the underlying redirect error: %v", err)
+		t.Fatalf("compact refresh did not retain the underlying redirect error: %v", err)
 	}
 	if got, want := err.Error(), "blocklists[1] "+strings.TrimPrefix(server.URL, "http://")+": feed request failed"; strings.Contains(got, secret) || !strings.Contains(got, want) {
 		t.Fatalf("redacted redirect error = %q; want %q without the token", got, want)
