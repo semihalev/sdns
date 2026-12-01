@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -131,13 +130,10 @@ func onlyCompactFeedFailures(err error) bool {
 	}
 }
 
-func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer, digest hash.Hash) compactKeyPipe {
+func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer) compactKeyPipe {
 	return openCompactKeyPipe(func(w io.Writer) error {
 		if wrap != nil {
 			w = wrap(w)
-		}
-		if digest != nil {
-			w = io.MultiWriter(w, digest)
 		}
 		skipped, err := c.emitRollingResponse(w, body)
 		err = errors.Join(err, body.Close())

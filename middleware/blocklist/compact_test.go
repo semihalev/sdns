@@ -937,17 +937,19 @@ func TestCompactRefreshKeepsFailedFeed(t *testing.T) {
 
 func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 	for _, tc := range []struct {
-		name, replacement string
-		rebuild           bool
+		name, replacement, confirmed string
+		rebuild                      bool
 	}{
 		{name: "empty"},
 		{name: "duplicate survivors in rebuild", replacement: strings.Repeat("one.test\n", 4), rebuild: true},
+		{name: "different confirmation body", replacement: "one.test\n", confirmed: "four.test"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := compactConfig(t) // default refresh interval is zero
-			var changed atomic.Bool
+			var response atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if !changed.Load() {
+				pass := response.Load()
+				if pass == 0 {
 					w.Header().Set("ETag", `"before"`)
 					_, _ = io.WriteString(w, "one.test\ntwo.test\nthree.test\n")
 					return
@@ -956,12 +958,16 @@ func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 					t.Errorf("confirmation request validator = %q, want before", got)
 				}
 				w.Header().Set("ETag", `"after"`)
+				if pass == 2 && tc.confirmed != "" {
+					_, _ = io.WriteString(w, tc.confirmed+"\n")
+					return
+				}
 				_, _ = io.WriteString(w, tc.replacement)
 			}))
 			defer server.Close()
 			cfg.BlockLists = []string{server.URL}
 			b := compactFixture(t, cfg)
-			changed.Store(true)
+			response.Store(1)
 			var err error
 			if tc.rebuild {
 				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
@@ -972,10 +978,14 @@ func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 				t.Errorf("first refresh = %v, want shrink confirmation", err)
 			}
 			rollingExpect(t, b, true, "one.test", "two.test", "three.test")
+			response.Store(2)
 			if err := b.refreshCompact(true); err != nil {
 				t.Fatal(err)
 			}
-			rollingExpect(t, b, tc.replacement != "", "one.test")
+			rollingExpect(t, b, tc.replacement != "" && tc.confirmed == "", "one.test")
+			if tc.confirmed != "" {
+				rollingExpect(t, b, true, tc.confirmed)
+			}
 			rollingExpect(t, b, false, "two.test", "three.test")
 			if got := b.compact.manifest.RollingSourceMetadata[compactSourceID(server.URL)].ETag; got != `"after"` {
 				t.Errorf("confirmed feed validator = %q, want after", got)
