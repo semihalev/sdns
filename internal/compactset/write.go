@@ -323,40 +323,79 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	// Tighten the reader bound as nonempty streams are found. Keep opening
 	// streams serially, and reduce the raw runs before opening the next one.
 	var sorter rollingInstallSorter
+	sortOwner := func(i int, body io.ReadCloser, openErr error) (int, error) {
+		if openErr != nil {
+			return 0, openErr
+		}
+		if body == nil {
+			return 0, errRolling
+		}
+		runs, err := sorter.sortRuns(ctx, rollingScanner(body, 4<<10), func(run int) string {
+			return runName(i, 0, run)
+		}, budget, opt.AdmitWrite, runBuffer)
+		return runs, errors.Join(err, body.Close())
+	}
+	reduceOwner := func(r *ownerRuns, keep int) error {
+		if r.count <= keep {
+			return nil
+		}
+		sorter.release()
+		pass, count, _, err := reduceRuns(ctx, func(pass, run int) string {
+			return runName(r.owner, r.pass+pass, run)
+		}, r.count, keep, fanIn, 4<<10, opt.AdmitWrite)
+		if err == nil {
+			r.pass, r.count = r.pass+pass, count
+		}
+		return err
+	}
 	for i, id := range opt.Owners {
 		if err := context.Cause(ctx); err != nil {
 			return m, err
 		}
 		body, openErr := owners[id]()
-		if openErr != nil {
-			return m, openErr
+		runs, err := sortOwner(i, body, openErr)
+		candidate := ownerRuns{owner: i, count: runs}
+		if err == nil && opt.CheckOwner != nil {
+			err = opt.CheckOwner(id, func() (int, error) {
+				if err := reduceOwner(&candidate, fanIn); err != nil {
+					return 0, err
+				}
+				var readers [fanIn]*rollingKeyReader
+				count := 0
+				err := rollingReadMerged(ctx, readers[:candidate.count], func(run int) (*rollingKeyReader, uint64, error) {
+					it, err := rollingReadKeys(runName(i, candidate.pass, run), 4<<10)
+					return it, 0, err
+				}, func([]byte, uint64) error {
+					count++
+					return nil
+				})
+				return count, err
+			})
 		}
-		if body == nil {
-			return m, errRolling
+		if err != nil && opt.RetryOwner != nil && ctx.Err() == nil {
+			retained, retryErr := opt.RetryOwner(id, err)
+			if retained != nil {
+				for run := range candidate.count {
+					if e := os.Remove(runName(i, candidate.pass, run)); e != nil {
+						return m, errors.Join(e, retained.Close())
+					}
+				}
+				runs, err = sortOwner(i, retained, retryErr)
+				candidate.pass, candidate.count = 0, runs
+			}
 		}
-		scan := rollingScanner(body, 4<<10)
-		runs, sortErr := sorter.sortRuns(ctx, scan, func(run int) string { return runName(i, 0, run) }, budget, opt.AdmitWrite, runBuffer)
-		if err = errors.Join(sortErr, body.Close()); err != nil {
+		if err != nil {
 			return m, err
 		}
-		if runs == 0 {
+		if candidate.count == 0 {
 			continue
 		}
-		active = append(active, ownerRuns{owner: i, count: runs})
+		active = append(active, candidate)
 		keep := min(fanIn, max(1, 2*fanIn/len(active)))
 		for j := range active {
-			r := &active[j]
-			if r.count <= keep {
-				continue
-			}
-			sorter.release()
-			pass, count, _, err := reduceRuns(ctx, func(pass, run int) string {
-				return runName(r.owner, r.pass+pass, run)
-			}, r.count, keep, fanIn, 4<<10, opt.AdmitWrite)
-			if err != nil {
+			if err := reduceOwner(&active[j], keep); err != nil {
 				return m, err
 			}
-			r.pass, r.count = r.pass+pass, count
 		}
 	}
 	sorter.release()
@@ -1286,7 +1325,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		spans = append(spans, span{uint32(start), uint32(len(arena))}) //nolint:gosec // G115: the install arena is at most 8 MiB.
 	}
 	if err := scan.Err(); err != nil {
-		return 0, err
+		return runs, err
 	}
 	if err := flush(); err != nil {
 		return 0, err

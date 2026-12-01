@@ -874,12 +874,112 @@ func awaitCompactTest[T any](t *testing.T, ctx context.Context, ch <-chan T, sta
 	}
 }
 
-func TestCompactRefreshIsAtomicAndSealsExpiredWindow(t *testing.T) {
+func TestCompactRefreshKeepsFailedFeed(t *testing.T) {
+	for _, mode := range []string{"delta", "rebuild"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := compactConfig(t)
+			local := writeCompactLocal(t, cfg.BlockListDir, "old-local.test\n")
+			var updated atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/bad":
+					if updated.Load() {
+						if got := r.Header.Get("If-None-Match"); got != `"saved"` {
+							t.Errorf("failed feed request validator = %q, want saved", got)
+						}
+						http.NotFound(w, r)
+						return
+					}
+					w.Header().Set("ETag", `"saved"`)
+					_, _ = io.WriteString(w, "kept.test\n")
+				case "/good":
+					if updated.Load() {
+						_, _ = io.WriteString(w, "new-remote.test\n")
+						return
+					}
+					_, _ = io.WriteString(w, "old-remote.test\n")
+				}
+			}))
+			defer server.Close()
+			cfg.BlockLists = []string{server.URL + "/bad", server.URL + "/good"}
+			b := compactFixture(t, cfg)
+			updated.Store(true)
+			if err := os.WriteFile(local, []byte("new-local.test\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if mode == "rebuild" {
+				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
+			} else {
+				err = b.refreshCompact(true)
+			}
+			if err == nil || !strings.Contains(err.Error(), "unexpected status 404") {
+				t.Fatalf("refresh = %v, want feed 404", err)
+			}
+			rollingExpect(t, b, true, "kept.test", "new-remote.test", "new-local.test")
+			rollingExpect(t, b, false, "old-remote.test", "old-local.test")
+			if got := b.compact.manifest.RollingSourceMetadata[compactSourceID(cfg.BlockLists[0])].ETag; got != `"saved"` {
+				t.Errorf("failed feed's stored validator = %q, want saved", got)
+			}
+		})
+	}
+}
+
+func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
+	for _, tc := range []struct {
+		name, replacement string
+		rebuild           bool
+	}{
+		{name: "empty"},
+		{name: "duplicate survivors in rebuild", replacement: strings.Repeat("one.test\n", 4), rebuild: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := compactConfig(t) // default refresh interval is zero
+			var changed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !changed.Load() {
+					w.Header().Set("ETag", `"before"`)
+					_, _ = io.WriteString(w, "one.test\ntwo.test\nthree.test\n")
+					return
+				}
+				if got := r.Header.Get("If-None-Match"); got != `"before"` {
+					t.Errorf("confirmation request validator = %q, want before", got)
+				}
+				w.Header().Set("ETag", `"after"`)
+				_, _ = io.WriteString(w, tc.replacement)
+			}))
+			defer server.Close()
+			cfg.BlockLists = []string{server.URL}
+			b := compactFixture(t, cfg)
+			changed.Store(true)
+			var err error
+			if tc.rebuild {
+				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
+			} else {
+				err = b.refreshCompact(true)
+			}
+			if err == nil || !strings.Contains(err.Error(), "shrunk") {
+				t.Errorf("first refresh = %v, want shrink confirmation", err)
+			}
+			rollingExpect(t, b, true, "one.test", "two.test", "three.test")
+			if err := b.refreshCompact(true); err != nil {
+				t.Fatal(err)
+			}
+			rollingExpect(t, b, tc.replacement != "", "one.test")
+			rollingExpect(t, b, false, "two.test", "three.test")
+			if got := b.compact.manifest.RollingSourceMetadata[compactSourceID(server.URL)].ETag; got != `"after"` {
+				t.Errorf("confirmed feed validator = %q, want after", got)
+			}
+		})
+	}
+}
+
+func TestCompactRefreshSealsExpiredWindow(t *testing.T) {
 	var revision atomic.Int32
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		current := revision.Load()
-		if current == 2 && r.Header.Get("If-None-Match") != `"v0"` {
-			t.Error("failed pass exposed a staged validator")
+		if current == 2 && r.Header.Get("If-None-Match") != `"v1"` {
+			t.Error("successful feed's validator did not advance")
 		}
 		w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, current))
 		_, _ = fmt.Fprintf(w, "first-%d.test\n", current)
@@ -902,8 +1002,8 @@ func TestCompactRefreshIsAtomicAndSealsExpiredWindow(t *testing.T) {
 	if err := b.refreshRolling(true); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("second feed refresh: %v; want unexpected EOF", err)
 	}
-	rollingExpect(t, b, true, "first-0.test", "second-0.test")
-	rollingExpect(t, b, false, "first-1.test", "second-1.test")
+	rollingExpect(t, b, true, "first-1.test", "second-0.test")
+	rollingExpect(t, b, false, "first-0.test", "second-1.test")
 	revision.Store(2)
 	if err := b.refreshRolling(true); err != nil {
 		t.Fatal(err)
@@ -1481,15 +1581,16 @@ func TestCompactLocalSkipsFIFO(t *testing.T) {
 }
 
 func TestCompactRemoteHostsParsing(t *testing.T) {
-	const input = " # comment\r\nUPPER.Example\n*.EXAMPLE.\t#wildcard\n0.0.0.0 a.test B.TEST.\n2001:DB8::7\tc.test\u2003D.test\nfe80::1%eth0 zoned.test\na\\.b.test.\nBücher.Test\n.\n"
-	const expected = "upper.example.\n*.example.\na.test.\nb.test.\nc.test.\nd.test.\nzoned.test.\na\\.b.test.\nbücher.test.\n.\n"
+	const input = "\ufeff0.0.0.0 BOm.Test\n # comment\r\nUPPER.Example\n*.EXAMPLE.\t#wildcard\n0.0.0.0 a.test B.TEST.\n2001:DB8::7\tc.test\u2003D.test\nfe80::1%eth0 zoned.test\na\\.b.test.\nBücher.Test\n.\n" +
+		"0.0.0.0\n0.0.0.0 skip.test bad..name.test\n[Adblock Plus 2.0]\na.test b.test\n0.0.0.0 invalid-\xff.test\n"
+	const expected = "bom.test.\nupper.example.\n*.example.\na.test.\nb.test.\nc.test.\nd.test.\nzoned.test.\na\\.b.test.\nbücher.test.\n.\n"
 	c := compactManager{refreshContext: t.Context()}
 	var out bytes.Buffer
-	if err := c.emitRollingResponse(&out, strings.NewReader(input)); err != nil || out.String() != expected {
-		t.Fatalf("parse = %q, %v", out.String(), err)
+	if skipped, err := c.emitRollingResponse(&out, strings.NewReader(input)); err != nil || skipped != 5 || out.String() != expected {
+		t.Fatalf("parse = %q, skipped %d, error %v", out.String(), skipped, err)
 	}
-	for _, bad := range []string{"not-an-ip a.test\n", "double..dot\n", strings.Repeat("a", 64) + ".test", `bare\`} {
-		if err := scanRollingHosts(strings.NewReader(bad), bufio.NewWriter(io.Discard), false); err == nil {
+	for _, bad := range []string{"not-an-ip a.test\n", "double..dot\n", strings.Repeat("a", 64) + ".test", `bare\`, "<html>\nvalid.test\n</html>\n"} {
+		if _, err := scanRollingHosts(strings.NewReader(bad), bufio.NewWriter(io.Discard), false); err == nil {
 			t.Errorf("accepted malformed feed %q", bad)
 		}
 	}
@@ -1498,8 +1599,8 @@ func TestCompactRemoteHostsParsing(t *testing.T) {
 func TestCompactLocalHostsParsing(t *testing.T) {
 	var out strings.Builder
 	writer := bufio.NewWriter(&out)
-	if err := scanRollingHosts(strings.NewReader("ignored-column UPPER..test\n"), writer, true); err != nil {
-		t.Fatal(err)
+	if skipped, err := scanRollingHosts(strings.NewReader("ignored-column UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n"), writer, true); err != nil || skipped != 1 {
+		t.Fatalf("local skipped %d, error %v", skipped, err)
 	}
 	if err := writer.Flush(); err != nil || out.String() != "upper..test.\n" {
 		t.Fatalf("local parse = %q, %v", out.String(), err)
@@ -1905,17 +2006,20 @@ func TestCompactLocalOpenedDirectoryCannotAliasStore(t *testing.T) {
 	rollingExpect(t, b, true, "kept.test")
 }
 
-func TestCompactLocalOversizeKeyNamesFile(t *testing.T) {
+func TestCompactLocalSkipsOversizeName(t *testing.T) {
 	cfg := compactConfig(t)
 	writeCompactLocal(t, cfg.BlockListDir, "kept.test\n")
 	b := compactFixture(t, cfg)
-	// The line fits the scanner, but appending the final dot exceeds MaxKey.
-	path := writeCompactLocal(t, cfg.BlockListDir, strings.Repeat("x", compactset.MaxKey)+"\n")
-	err := b.refreshRolling(false)
-	if err == nil || !strings.Contains(err.Error(), filepath.Base(path)) || !strings.Contains(err.Error(), "canonical DNS name exceeds") {
-		t.Fatalf("refresh with oversize key: %v", err)
+	// The row fits the reader, but appending the final dot exceeds MaxKey.
+	writeCompactLocal(t, cfg.BlockListDir, strings.Repeat("x", compactset.MaxKey)+"\nnew.test\n")
+	if err := b.refreshRolling(false); err != nil {
+		t.Fatal(err)
 	}
-	rollingExpect(t, b, true, "kept.test")
+	rollingExpect(t, b, true, "new.test")
+	rollingExpect(t, b, false, "kept.test")
+	if got := b.Length(); got != 1 {
+		t.Errorf("active length = %d, want 1", got)
+	}
 }
 
 func TestCompactRelativeAliasFingerprint(t *testing.T) {
@@ -2035,16 +2139,6 @@ func TestCompactResponseValidators(t *testing.T) {
 		got := b.compact.manifest.RollingSourceMetadata[id]
 		if got.ETag != want.ETag || got.LastModified != want.LastModified {
 			t.Fatalf("stored validators = (%q, %q); want (%q, %q)", got.ETag, got.LastModified, want.ETag, want.LastModified)
-		}
-	}
-}
-
-func TestCompactRejectsMalformedUTF8Names(t *testing.T) {
-	const input = "0.0.0.0 invalid-\xff.test\n"
-	for _, local := range []bool{false, true} {
-		err := scanRollingHosts(strings.NewReader(input), bufio.NewWriter(io.Discard), local)
-		if err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
-			t.Errorf("scanner (local=%t): %v", local, err)
 		}
 	}
 }

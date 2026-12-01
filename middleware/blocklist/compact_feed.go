@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -37,15 +38,26 @@ func (b *BlockList) runCompactRefresh(refreshRemote bool) {
 	for {
 		select {
 		case <-timer.C:
-			if err := b.refreshCompact(refreshRemote); err != nil && (c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
+			if err := b.refreshCompact(refreshRemote); err != nil && !onlyCompactFeedFailures(err) &&
+				(c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
 				c.logRefreshFailure(err)
 			}
 			refreshRemote = true
 		case <-c.refreshContext.Done():
 			return
 		}
-		if interval <= 0 || len(b.cfg.BlockLists) == 0 {
+		if len(b.cfg.BlockLists) == 0 {
 			return
+		}
+		if interval <= 0 {
+			c.mu.Lock()
+			pending := len(c.pendingFeedShrinks) != 0 && !c.closed && c.writeError() == nil
+			c.mu.Unlock()
+			if !pending {
+				return
+			}
+			timer.Reset(time.Minute)
+			continue
 		}
 		// Wait after each pass rather than queueing overlapping refreshes.
 		timer.Reset(interval)
@@ -79,6 +91,48 @@ func compactFeedError(uris []string, uri string, err error) error {
 		host = u.Host
 	}
 	return fmt.Errorf("blocklists[%d] %s: %w", slices.Index(uris, uri)+1, host, err)
+}
+
+type compactFeedFailure struct{ cause error }
+
+func (e compactFeedFailure) Error() string { return e.cause.Error() }
+func (e compactFeedFailure) Unwrap() error { return e.cause }
+
+// A stream error may be joined with an unrelated scratch cleanup error.
+func onlyCompactFeedFailures(err error) bool {
+	switch err := err.(type) {
+	case compactFeedFailure:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, cause := range err.Unwrap() {
+			if !onlyCompactFeedFailures(cause) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer, digest hash.Hash) compactKeyPipe {
+	return openCompactKeyPipe(func(w io.Writer) error {
+		if wrap != nil {
+			w = wrap(w)
+		}
+		if digest != nil {
+			w = io.MultiWriter(w, digest)
+		}
+		skipped, err := c.emitRollingResponse(w, body)
+		err = errors.Join(err, body.Close())
+		if skipped != 0 && err == nil {
+			zlog.Warn("Skipped malformed compact blocklist rows", "feed_id", compactSourceID(uri), "rows", skipped)
+		}
+		if err != nil && !errors.Is(err, errRollingRAM) {
+			err = compactFeedFailure{compactFeedError(uris, uri, err)}
+		}
+		return err
+	}, body.cancel)
 }
 
 // A redirect failure can contain a complete Location, even after unwrapping
@@ -293,61 +347,117 @@ func (r compactFeedReader) Read(p []byte) (int, error) {
 
 // Fail the pipe before EOF on an invalid, truncated
 // or oversized transfer. The builder never accepts a partial inventory.
-func (c *compactManager) emitRollingResponse(out io.Writer, body io.Reader) error {
+func (c *compactManager) emitRollingResponse(out io.Writer, body io.Reader) (int, error) {
 	limited := &io.LimitedReader{R: body, N: maxBlocklistBytes + 1}
 	input := compactFeedReader{r: limited, ctx: c.refreshContext}
 	writer := bufio.NewWriterSize(out, 256<<10) // covered by compactStreamMemory
-	err := scanRollingHosts(input, writer, false)
+	skipped, err := scanRollingHosts(input, writer, false)
 	if limited.N == 0 {
-		return fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
+		return skipped, fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
 	}
 	if err != nil {
-		return err
+		return skipped, err
 	}
 	if err = writer.Flush(); err != nil {
-		return err
+		return skipped, err
 	}
-	return c.refreshContext.Err()
+	return skipped, c.refreshContext.Err()
 }
 
-func scanRollingHosts(input io.Reader, out *bufio.Writer, local bool) error {
-	sc := bufio.NewScanner(input)
-	for sc.Scan() {
-		line, _, _ := bytes.Cut(sc.Bytes(), []byte{'#'})
+func scanRollingHosts(input io.Reader, out *bufio.Writer, local bool) (skipped int, err error) {
+	reader := bufio.NewReaderSize(input, bufio.MaxScanTokenSize)
+	usable := false
+rows:
+	for firstRow, eof := true, false; !eof; firstRow = false {
+		line, readErr := reader.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			skipped++
+			for readErr == bufio.ErrBufferFull {
+				_, readErr = reader.ReadSlice('\n')
+			}
+			line = nil
+		}
+		if readErr != nil && readErr != io.EOF {
+			return skipped, readErr
+		}
+		eof = readErr == io.EOF
+		if firstRow {
+			line = bytes.TrimPrefix(line, []byte("\ufeff"))
+		}
+		line, _, _ = bytes.Cut(line, []byte{'#'})
+		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
 		if !local {
-			if done, err := writeRollingPlainName(out, line); err != nil {
-				return err
-			} else if done {
+			if line[0] == '<' && !usable {
+				return skipped + 1, fmt.Errorf("feed returned an HTML or XML document")
+			}
+			if line[0] == '[' || line[0] == '<' {
+				skipped++
 				continue
+			}
+			if !rollingIPAddress(line) {
+				if done, err := writeRollingPlainName(out, line); err != nil {
+					return skipped, err
+				} else if done {
+					usable = true
+					continue
+				}
 			}
 		}
 		var first []byte
-		hosts := false
-		for field := range bytes.FieldsSeq(line) {
-			if first == nil {
-				first = field
-				continue
+		for first = range bytes.FieldsSeq(line) {
+			break
+		}
+		names := bytes.TrimSpace(line[len(first):])
+		if !local && (len(names) == 0) == rollingIPAddress(first) {
+			skipped++
+			continue
+		}
+		if len(names) == 0 {
+			names = first
+		}
+		// Validate the whole row before writing any of its aliases.
+		for field := range bytes.FieldsSeq(names) {
+			if !validRollingName(field, local) {
+				skipped++
+				continue rows
 			}
-			if !local && !hosts {
-				if _, err := netip.ParseAddr(string(first)); err != nil {
-					return fmt.Errorf("feed hosts row has no address: %q", first)
-				}
-			}
-			hosts = true
+		}
+		for field := range bytes.FieldsSeq(names) {
 			if err := emitRollingName(out, field, local); err != nil {
-				return err
+				return skipped, err
 			}
 		}
-		if !hosts && first != nil {
-			if err := emitRollingName(out, first, local); err != nil {
-				return err
-			}
-		}
+		usable = true
 	}
-	return sc.Err()
+	if !local && !usable && skipped != 0 {
+		return skipped, fmt.Errorf("feed has no usable rules (%d malformed rows)", skipped)
+	}
+	return skipped, nil
+}
+
+func rollingIPAddress(field []byte) bool {
+	// Avoid building a netip parse error for ordinary domain rows.
+	first, last := field[0], field[len(field)-1]
+	if (first < '0' || first > '9' || last < '0' || last > '9') && bytes.IndexByte(field, ':') < 0 {
+		return false
+	}
+	_, err := netip.ParseAddr(string(field))
+	return err == nil
+}
+
+func validRollingName(field []byte, local bool) bool {
+	if !utf8.Valid(field) {
+		return false
+	}
+	name := string(field)
+	if local {
+		return len(name) < compactset.MaxKey || len(name) == compactset.MaxKey && dns.IsFqdn(name)
+	}
+	_, ok := dns.IsDomainName(name)
+	return ok && dns.IsFqdn(dns.Fqdn(name))
 }
 
 func emitRollingName(out *bufio.Writer, field []byte, local bool) error {
@@ -356,24 +466,7 @@ func emitRollingName(out *bufio.Writer, field []byte, local bool) error {
 			return err
 		}
 	}
-	if !utf8.Valid(field) {
-		return fmt.Errorf("invalid UTF-8 in DNS name %q", field)
-	}
-	name := string(field)
-	if !local {
-		if _, ok := dns.IsDomainName(name); !ok {
-			return fmt.Errorf("invalid feed DNS name %q", name)
-		}
-	}
-	key := dns.CanonicalName(name)
-	if local {
-		if len(key) > compactset.MaxKey {
-			return fmt.Errorf("canonical DNS name exceeds %d bytes", compactset.MaxKey)
-		}
-	} else if !dns.IsFqdn(key) {
-		return fmt.Errorf("noncanonical feed DNS name %q", key)
-	}
-	if _, err := out.WriteString(key); err != nil {
+	if _, err := out.WriteString(dns.CanonicalName(string(field))); err != nil {
 		return err
 	}
 	return out.WriteByte('\n')
@@ -430,7 +523,11 @@ func (b *BlockList) emitRollingLocal(ctx context.Context, out io.Writer, ledger 
 	writer := bufio.NewWriterSize(out, compactLocalEmitBuffer)
 	err := walkCompactFeedLocal(ctx, b.cfg.BlockListDir, b.compact.dir, ledger, func(path string, f *os.File, info os.FileInfo) error {
 		frameCompactLocalFile(h, path, info.Size())
-		return scanRollingHosts(compactFeedReader{r: io.TeeReader(f, h), ctx: ctx}, writer, true)
+		skipped, err := scanRollingHosts(compactFeedReader{r: io.TeeReader(f, h), ctx: ctx}, writer, true)
+		if skipped != 0 && err == nil {
+			zlog.Warn("Skipped malformed compact blocklist rows", "path", path, "rows", skipped)
+		}
+		return err
 	})
 	if err != nil {
 		return err

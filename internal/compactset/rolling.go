@@ -13,7 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"math/bits"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -65,6 +67,12 @@ type RollingOptions struct {
 	// AdmitWrite approves growth in a file's logical size before BuildRolling
 	// writes it, allowing the caller to account for blocks allocated on disk.
 	AdmitWrite func(oldSize, newSize uint64) error
+	// RetryOwner may replace a failed build input with a retained stream.
+	// A nil stream leaves the failure fatal.
+	RetryOwner func(id string, err error) (io.ReadCloser, error)
+	// CheckOwner validates a sorted candidate before BuildRolling keeps it.
+	// count returns its unique key count and need only be called when needed.
+	CheckOwner func(id string, count func() (int, error)) error
 }
 
 // rollingFile identifies a digest-verified immutable file by basename.
@@ -852,6 +860,17 @@ func rollingFindInPart(part *psnPartition, key []byte) int {
 	return block*psnBlock + i
 }
 
+// OwnerCounts returns the unique live key counts in manifest owner order.
+func (r *Rolling) OwnerCounts(ctx context.Context) (counts [64]int, err error) {
+	err = r.walkRollingOwners(ctx, ^uint64(0), func(_ []byte, mask uint64) error {
+		for ; mask != 0; mask &= mask - 1 {
+			counts[bits.TrailingZeros64(mask)]++
+		}
+		return nil
+	})
+	return counts, err
+}
+
 // IterateOwner visits the canonical keys owned by one source in the live view.
 // Each key is borrowed, read-only, and valid only until visit returns.
 func (r *Rolling) IterateOwner(ctx context.Context, owner string, visit func([]byte) error) error {
@@ -859,7 +878,10 @@ func (r *Rolling) IterateOwner(ctx context.Context, owner string, visit func([]b
 	if i < 0 {
 		return fmt.Errorf("%w: unknown owner %q", errRolling, owner)
 	}
-	mask := uint64(1) << i
+	return r.walkRollingOwners(ctx, uint64(1)<<i, func(key []byte, _ uint64) error { return visit(key) })
+}
+
+func (r *Rolling) walkRollingOwners(ctx context.Context, owners uint64, visit func([]byte, uint64) error) error {
 	var merge rollingPartMerge
 	for _, part := range r.parts {
 		if err := context.Cause(ctx); err != nil {
@@ -870,8 +892,8 @@ func (r *Rolling) IterateOwner(ctx context.Context, owner string, visit func([]b
 			if n&1023 == 0 && ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
-			if key.run.mask(key.index, r.width)&mask != 0 {
-				if err := visit(key.key); err != nil {
+			if mask := key.run.mask(key.index, r.width) & owners; mask != 0 {
+				if err := visit(key.key, mask); err != nil {
 					return err
 				}
 			}

@@ -68,6 +68,8 @@ type compactManager struct {
 	tombstones         int
 	length             int
 	refreshContext     context.Context
+	pendingFeedShrinks map[string][32]byte // under mu; rejected candidates awaiting confirmation
+	priorFeedShrinks   map[string][32]byte // read-only snapshot for the current pass
 	cancelRefresh      context.CancelFunc
 	workersDone        chan struct{}
 	admissionObserver  compactAdmissionObserver

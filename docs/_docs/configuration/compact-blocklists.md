@@ -54,6 +54,8 @@ files, including symlinks to those files. A dangling link anywhere in the tree
 or a root that is not a directory fails the scan rather than removing the
 current local rules. A rule in more than one source stays in the index until
 its last owner drops it.
+Malformed rows are skipped in remote feeds and local files. A remote response
+with malformed rows and no usable rules is rejected.
 Old copies saved by the map backend count as local rules too. Check for them
 before switching, or they can keep blocking entries that the remote feed has
 removed.
@@ -66,8 +68,11 @@ A `304 Not Modified` response reuses existing rules; a downloaded feed with the
 same parsed rules leaves the policy files alone, though HTTP validators may
 still be checkpointed. An ordinary change writes a segment and folds part of
 the index rather than rewriting the entire base. Larger pending changes can
-cause more of the base to be folded. A failed pass does not publish a partial
-replacement.
+cause more of the base to be folded. A failed feed keeps its current rules and
+HTTP validators; other feeds and local files can still update.
+If a feed loses more than half of its rules, sdns keeps the previous list until
+the same parsed response arrives again. With periodic refresh disabled, sdns
+checks again after one minute while a confirmation is pending.
 
 The [blocking rules]({{ '/docs/configuration/access-control/' | relative_url }}#blocking-names)
 still apply. Configured rules and manual API edits are separate from the feed
