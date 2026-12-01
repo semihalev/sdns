@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/semihalev/zlog/v2"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,9 +26,21 @@ func linuxCompactAvailableMemory() (uint64, error) {
 		return 0, err
 	}
 	const mount = "/sys/fs/cgroup"
-	id, _ := compactMountID(mount)
+	id, err := compactMountID(mount)
+	if errors.Is(err, os.ErrPermission) {
+		compactWarnCgroupPermission(err)
+		return host, nil
+	}
 	group, err := compactRollingCgroupAvailableAt(mount, "/proc/self/mountinfo", "/proc/self/cgroup", id)
 	return min(host, group), err
+}
+
+var compactCgroupPermissionWarning sync.Once
+
+func compactWarnCgroupPermission(err error) {
+	compactCgroupPermissionWarning.Do(func() {
+		zlog.Warn("Compact blocklist cannot read cgroup memory limits; using host MemAvailable", "error", err.Error())
+	})
 }
 
 // compactMountID returns zero when fdinfo does not contain a mount ID.
@@ -48,8 +62,14 @@ func compactMountID(path string) (uint64, error) {
 	return 0, nil
 }
 
-func compactRollingCgroupAvailableAt(mount, mountinfo, cgroup string, id uint64) (uint64, error) {
-	mount, err := filepath.EvalSymlinks(mount)
+func compactRollingCgroupAvailableAt(mount, mountinfo, cgroup string, id uint64) (available uint64, err error) {
+	defer func() {
+		if errors.Is(err, os.ErrPermission) {
+			compactWarnCgroupPermission(err)
+			available, err = math.MaxUint64, nil
+		}
+	}()
+	mount, err = filepath.EvalSymlinks(mount)
 	if os.IsNotExist(err) {
 		return math.MaxUint64, nil
 	}

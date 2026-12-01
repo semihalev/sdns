@@ -14,6 +14,23 @@ import (
 	"github.com/semihalev/sdns/internal/compactset"
 )
 
+func TestCompactCgroupPermissionFallsBackToHost(t *testing.T) {
+	mount := t.TempDir()
+	mountinfo := filepath.Join(mount, "mountinfo")
+	if err := os.WriteFile(mountinfo, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(mountinfo); !errors.Is(err, os.ErrPermission) { //nolint:gosec // test-owned path
+		if err == nil {
+			t.Skip("process can read files without read permission")
+		}
+		t.Fatal(err)
+	}
+	if got, err := compactRollingCgroupAvailableAt(mount, mountinfo, "", 0); err != nil || got != math.MaxUint64 {
+		t.Fatalf("denied mountinfo: available = %d, error = %v; want no cgroup constraint", got, err)
+	}
+}
+
 func TestCompactRollingCgroupMount(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

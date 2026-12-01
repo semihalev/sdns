@@ -81,7 +81,8 @@ not a surviving parent rule or independently stored child rules.
 On Linux, memory checks use `MemAvailable` or the tightest remaining memory
 under applicable cgroup v2 limits, including ancestors visible through the
 cgroup mount, whichever is smaller.
-If the cgroup mount is absent or is not v2, only `MemAvailable` applies.
+If the cgroup mount is absent or is not v2, or permissions prevent probing its
+limits, only `MemAvailable` applies.
 The checks estimate memory to prepare the update and reopen it later. They do
 not cap the process or account for future changes in available RAM. Mapped
 pages still use RAM when resident. If a delta is too large or does not fit in
