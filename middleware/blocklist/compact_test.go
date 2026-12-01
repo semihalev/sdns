@@ -892,6 +892,16 @@ func TestCompactRefreshIsAtomicAndSealsExpiredWindow(t *testing.T) {
 	}
 }
 
+func TestCompactDiskReserveIsCapped(t *testing.T) {
+	c := &compactManager{}
+	c.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
+		return compactAdmissionDisk{available: 40 << 30, capacity: 500 << 30, block: 4096}, nil
+	}
+	if budget, _, err := c.admissionDisk("refresh"); err != nil || budget != 36<<30 {
+		t.Fatalf("available budget = %d, error = %v; want 36 GiB", budget, err)
+	}
+}
+
 func TestRollingRefreshAdmission(t *testing.T) {
 	for _, tc := range []struct{ name, wantError string }{
 		{"flash", "flash during rolling feed refresh"},

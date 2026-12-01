@@ -95,10 +95,10 @@ capped at 1 GiB. Filesystem space checks still apply.
 
 Before staging a candidate, sdns budgets its writes against usable free space
 on the compact filesystem, leaving the greater of 32 MiB or 10% of filesystem
-capacity free, plus room for a checkpoint. The checkpoint rechecks available
-space before writing. On Linux the data barrier uses `syncfs`, which can flush
-unrelated dirty data on the same filesystem. Darwin syncs the new files
-individually.
+capacity (capped at 4 GiB) free, plus room for a checkpoint. The checkpoint
+rechecks available space before writing. On Linux the data barrier uses
+`syncfs`, which can flush unrelated dirty data on the same filesystem. Darwin
+syncs the new files individually.
 
 ## Checkpoints and recovery
 

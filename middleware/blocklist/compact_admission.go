@@ -51,7 +51,7 @@ func (c *compactManager) admissionDisk(stage string) (budget, block uint64, err 
 		err = fmt.Errorf("invalid usable-block observation")
 	}
 	if err == nil {
-		reserve := max(uint64(compactDeviceReserve), (d.capacity-1)/10+1)
+		reserve := max(compactDeviceReserve, min((d.capacity-1)/10+1, 4<<30))
 		if d.available >= reserve {
 			return d.available - reserve, d.block, nil
 		}
