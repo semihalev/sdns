@@ -35,12 +35,17 @@ func (b *BlockList) runCompactRefresh() {
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	interval := b.cfg.BlocklistRefreshInterval.Duration
+	const lastStartupRetry = 32 * time.Second
 	retry := time.Second
 	for {
 		var err error
+		var pending bool
 		select {
 		case <-timer.C:
-			err = b.refreshCompact(true)
+			c.mu.Lock()
+			err = b.refreshRolling(true)
+			pending = len(c.pendingFeedShrinks) != 0
+			c.finishCompactBuilder()
 			if err != nil && !onlyCompactFeedFailures(err) &&
 				(c.refreshContext.Err() == nil || errors.Is(err, errCompactUncertainCommit)) {
 				c.logRefreshFailure(err)
@@ -48,31 +53,25 @@ func (b *BlockList) runCompactRefresh() {
 		case <-c.refreshContext.Done():
 			return
 		}
-		if len(b.cfg.BlockLists) == 0 {
+		if c.refreshContext.Err() != nil || len(b.cfg.BlockLists) == 0 {
 			return
 		}
-		c.mu.Lock()
-		writable := !c.closed && c.writeError() == nil
-		pending := len(c.pendingFeedShrinks) != 0
-		c.mu.Unlock()
 		// Wait after each pass rather than queueing overlapping refreshes.
 		wait := interval
 		switch {
-		case !writable:
 		case pending:
 			// A reduced feed needs a later pass to confirm it, and not one
 			// so soon that it reads the same half-written file.
 			wait = max(wait, time.Minute)
-		case err != nil:
-			// The system resolver can be this server, whose listeners may not
-			// have started during the first pass, so a failed pass is retried
-			// sooner than the interval.
+		case err == nil:
+			retry = 0
+		case retry > 0 && retry <= lastStartupRetry:
+			// At startup this server may not be listening as the system's
+			// resolver yet. Retry early without making it a steady-state poll.
 			if wait <= 0 || retry < wait {
 				wait = retry
 			}
-			retry = min(2*retry, time.Hour)
-		default:
-			retry = time.Second
+			retry *= 2
 		}
 		if wait <= 0 {
 			return

@@ -26,7 +26,7 @@ blocklist_compact = true
 |---|---|---|
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
-| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A failed pass is retried sooner, after one second at first and then at doubling delays up to an hour. There is no periodic pass without remote URLs. |
+| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. Startup failures are retried a few times over about a minute. There is no periodic pass without remote URLs. |
 | `blocklist_checkpoint_window` | `"24h"` when enabled | Time before capturing uncheckpointed policy. Explicit `"0s"` makes it eligible for capture immediately; disk I/O still runs in the background. |
 
 Both durations must be nonnegative, and positive values require compact mode.
