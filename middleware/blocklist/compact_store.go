@@ -180,7 +180,6 @@ func (b *BlockList) runCompactCheckpointsAndFolds() {
 	c := b.compact
 	var retryAt time.Time
 	var foldRetryDelay time.Duration
-	var lastFoldError string
 	var requested bool
 	for {
 		c.checkpointMu.Lock()
@@ -218,11 +217,10 @@ func (b *BlockList) runCompactCheckpointsAndFolds() {
 				return
 			}
 			if err == nil {
-				foldRetryDelay, lastFoldError = 0, ""
+				foldRetryDelay = 0
 			} else if c.refreshContext.Err() == nil {
-				if message := err.Error(); foldRetryDelay == 0 || message != lastFoldError {
-					zlog.Error("Compact blocklist API fold failed", "error", message)
-					lastFoldError = message
+				if foldRetryDelay == 0 {
+					zlog.Error("Compact blocklist API fold failed", "error", err.Error())
 				}
 				foldRetryDelay = min(compactRetryMax, max(time.Second, 2*foldRetryDelay))
 				retryAt = time.Now().Add(foldRetryDelay)

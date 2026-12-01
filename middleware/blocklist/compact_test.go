@@ -565,8 +565,8 @@ func TestCompactFoldAdmissionKeepsPendingEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := bytes.Count(recorded, []byte("Compact blocklist API fold failed")); got != 3 {
-		t.Fatalf("logged %d fold failures, want three (ENOSPC, EIO, EIO after recovery)", got)
+	if got := bytes.Count(recorded, []byte("Compact blocklist API fold failed")); got != 2 {
+		t.Fatalf("logged %d fold failures, want two (one per failure streak)", got)
 	}
 }
 
