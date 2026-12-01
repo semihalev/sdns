@@ -892,6 +892,55 @@ func TestCompactRefreshKeepsFailedFeed(t *testing.T) {
 	}
 }
 
+func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
+	for _, tc := range []struct {
+		name, replacement string
+		rebuild           bool
+	}{
+		{name: "empty"},
+		{name: "duplicate survivors in rebuild", replacement: strings.Repeat("one.test\n", 4), rebuild: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := compactConfig(t) // default refresh interval is zero
+			var changed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !changed.Load() {
+					w.Header().Set("ETag", `"before"`)
+					_, _ = io.WriteString(w, "one.test\ntwo.test\nthree.test\n")
+					return
+				}
+				if got := r.Header.Get("If-None-Match"); got != `"before"` {
+					t.Errorf("confirmation request validator = %q, want before", got)
+				}
+				w.Header().Set("ETag", `"after"`)
+				_, _ = io.WriteString(w, tc.replacement)
+			}))
+			defer server.Close()
+			cfg.BlockLists = []string{server.URL}
+			b := compactFixture(t, cfg)
+			changed.Store(true)
+			var err error
+			if tc.rebuild {
+				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
+			} else {
+				err = b.refreshCompact(true)
+			}
+			if err == nil || !strings.Contains(err.Error(), "shrunk") {
+				t.Errorf("first refresh = %v, want shrink confirmation", err)
+			}
+			rollingExpect(t, b, true, "one.test", "two.test", "three.test")
+			if err := b.refreshCompact(true); err != nil {
+				t.Fatal(err)
+			}
+			rollingExpect(t, b, tc.replacement != "", "one.test")
+			rollingExpect(t, b, false, "two.test", "three.test")
+			if got := b.compact.manifest.RollingSourceMetadata[compactSourceID(server.URL)].ETag; got != `"after"` {
+				t.Errorf("confirmed feed validator = %q, want after", got)
+			}
+		})
+	}
+}
+
 func TestCompactRefreshSealsExpiredWindow(t *testing.T) {
 	var revision atomic.Int32
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1924,17 +1973,20 @@ func TestCompactLocalOpenedDirectoryCannotAliasStore(t *testing.T) {
 	rollingExpect(t, b, true, "kept.test")
 }
 
-func TestCompactLocalOversizeKeyNamesFile(t *testing.T) {
+func TestCompactLocalSkipsOversizeName(t *testing.T) {
 	cfg := compactConfig(t)
 	writeCompactLocal(t, cfg.BlockListDir, "kept.test\n")
 	b := compactFixture(t, cfg)
-	// The line fits the scanner, but appending the final dot exceeds MaxKey.
-	path := writeCompactLocal(t, cfg.BlockListDir, strings.Repeat("x", compactset.MaxKey)+"\n")
-	err := b.refreshRolling(false)
-	if err == nil || !strings.Contains(err.Error(), filepath.Base(path)) || !strings.Contains(err.Error(), "canonical DNS name exceeds") {
-		t.Fatalf("refresh with oversize key: %v", err)
+	// The row fits the reader, but appending the final dot exceeds MaxKey.
+	writeCompactLocal(t, cfg.BlockListDir, strings.Repeat("x", compactset.MaxKey)+"\nnew.test\n")
+	if err := b.refreshRolling(false); err != nil {
+		t.Fatal(err)
 	}
-	rollingExpect(t, b, true, "kept.test")
+	rollingExpect(t, b, true, "new.test")
+	rollingExpect(t, b, false, "kept.test")
+	if got := b.Length(); got != 1 {
+		t.Errorf("active length = %d, want 1", got)
+	}
 }
 
 func TestCompactRelativeAliasFingerprint(t *testing.T) {

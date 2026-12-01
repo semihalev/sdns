@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -45,8 +46,18 @@ func (b *BlockList) runCompactRefresh(refreshRemote bool) {
 		case <-c.refreshContext.Done():
 			return
 		}
-		if interval <= 0 || len(b.cfg.BlockLists) == 0 {
+		if len(b.cfg.BlockLists) == 0 {
 			return
+		}
+		if interval <= 0 {
+			c.mu.Lock()
+			pending := len(c.pendingFeedShrinks) != 0 && !c.closed && c.writeError() == nil
+			c.mu.Unlock()
+			if !pending {
+				return
+			}
+			timer.Reset(time.Minute)
+			continue
 		}
 		// Wait after each pass rather than queueing overlapping refreshes.
 		timer.Reset(interval)
@@ -104,10 +115,13 @@ func onlyCompactFeedFailures(err error) bool {
 	}
 }
 
-func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer) compactKeyPipe {
+func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer, digest hash.Hash) compactKeyPipe {
 	return openCompactKeyPipe(func(w io.Writer) error {
 		if wrap != nil {
 			w = wrap(w)
+		}
+		if digest != nil {
+			w = io.MultiWriter(w, digest)
 		}
 		skipped, err := c.emitRollingResponse(w, body)
 		err = errors.Join(err, body.Close())

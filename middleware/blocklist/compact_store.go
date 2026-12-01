@@ -8,6 +8,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"os"
@@ -567,6 +568,43 @@ func (c *compactManager) checkRollingManifest(m compactManifest, uris []string) 
 	return nil
 }
 
+// Sample all live owner counts once, only when comparing a potential shrink.
+func (c *compactManager) rollingOwnerCount() func(string) (int, error) {
+	var counts [64]int
+	sampled := false
+	return func(id string) (int, error) {
+		slot := slices.Index(c.manifest.Rolling.Owners, id)
+		if slot < 0 {
+			return 0, nil
+		}
+		if !sampled {
+			var err error
+			counts, err = c.base.OwnerCounts(c.refreshContext)
+			if err != nil {
+				return 0, err
+			}
+			sampled = true
+		}
+		return counts[slot], nil
+	}
+}
+
+func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, digest hash.Hash, before, after int) error {
+	if before > 0 && after < before-after {
+		sum := [sha256.Size]byte(digest.Sum(nil))
+		if prior, ok := c.priorFeedShrinks[id]; !ok || prior != sum {
+			if c.pendingFeedShrinks == nil {
+				c.pendingFeedShrinks = make(map[string][sha256.Size]byte)
+			}
+			c.pendingFeedShrinks[id] = sum
+			return compactFeedFailure{compactFeedError(uris, uri, fmt.Errorf(
+				"feed shrunk from %d to %d rules; waiting for confirmation", before, after))}
+		}
+	}
+	delete(c.pendingFeedShrinks, id)
+	return nil
+}
+
 func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64) error {
 	uris := b.cfg.BlockLists
 	c := b.compact
@@ -597,6 +635,9 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	current := c.base
 	var feedErrors []error
 	var beforeFeed rollingInstallInput
+	ownerCount := c.rollingOwnerCount()
+	var feedURI, feedID string
+	var digest hash.Hash
 	stored := func(id string) (io.ReadCloser, error) {
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
@@ -606,6 +647,20 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		owners[id] = func() (io.ReadCloser, error) { return stored(id) }
 	}
 	if current != nil {
+		opt.CheckOwner = func(id string, count func() (int, error)) error {
+			if id != feedID {
+				return nil
+			}
+			before, err := ownerCount(id)
+			if err != nil || before == 0 {
+				return err
+			}
+			after, err := count()
+			if err != nil {
+				return err
+			}
+			return c.checkCompactFeedShrink(uris, feedURI, id, digest, before, after)
+		}
 		opt.RetryOwner = func(id string, err error) (io.ReadCloser, error) {
 			if !onlyCompactFeedFailures(err) {
 				return nil, err
@@ -625,6 +680,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 				metadata[id] = next
 				return stored(id)
 			}
+			feedID = ""
 			beforeFeed = input
 			body, transport, err := requestCompactSource(c.refreshContext, uri, next)
 			if err != nil {
@@ -632,9 +688,17 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			}
 			metadata[id] = transport
 			if body == nil {
+				delete(c.pendingFeedShrinks, id)
 				return stored(id)
 			}
-			return c.openRollingFeed(uris, uri, body, input.wrap), nil
+			if current != nil {
+				feedURI, feedID = uri, id
+				if digest == nil {
+					digest = sha256.New()
+				}
+				digest.Reset()
+			}
+			return c.openRollingFeed(uris, uri, body, input.wrap, digest), nil
 		}
 	}
 	m, err := compactset.BuildRolling(c.refreshContext, opt, int64(workspace), owners, previous) //nolint:gosec // workspace is capped at 1 GiB
@@ -659,7 +723,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 
 // A pass stages successful downloads and publishes at most one base generation.
 // A failed feed keeps its rules; a failed build leaves the active policy unchanged.
-func (b *BlockList) refreshRolling(refreshRemote bool) error {
+func (b *BlockList) refreshRolling(refreshRemote bool) (err error) {
 	c := b.compact
 	if c.closed {
 		return errCompactClosed
@@ -673,6 +737,20 @@ func (b *BlockList) refreshRolling(refreshRemote bool) error {
 	var uris []string
 	if refreshRemote {
 		uris = b.cfg.BlockLists
+		// A delta and its fallback rebuild belong to the same pass. Neither
+		// may confirm a candidate first seen by the other.
+		c.priorFeedShrinks = c.pendingFeedShrinks
+		c.pendingFeedShrinks = maps.Clone(c.priorFeedShrinks)
+		defer func() {
+			if err != nil && !onlyCompactFeedFailures(err) {
+				for id, sum := range c.priorFeedShrinks {
+					if _, ok := c.pendingFeedShrinks[id]; !ok {
+						c.pendingFeedShrinks[id] = sum
+					}
+				}
+			}
+			c.priorFeedShrinks = nil
+		}()
 	}
 	c.retryCompactCleanup()
 	failedLocalWorkspace, err := b.refreshRollingDelta(uris)
@@ -751,7 +829,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 	}
 	changes := make([]*compactset.RollingChange, 0, len(uris)+1)
 	var adds, removes uint64
-	diff := func(id string, open func() compactKeyPipe) error {
+	diff := func(id string, open func() compactKeyPipe, check func(*compactset.RollingChange) error) error {
 		if admissionErr != nil {
 			return admissionErr
 		}
@@ -765,6 +843,14 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		change, err := compactOwnerDiff(c.refreshContext, refresh, id, open())
 		if err != nil {
 			return err
+		}
+		if check != nil {
+			if err := check(change); err != nil {
+				if change != nil {
+					err = errors.Join(err, change.Close())
+				}
+				return err
+			}
 		}
 		if change == nil {
 			return nil
@@ -793,7 +879,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 				return b.emitRollingLocal(ctx, w, ledger, fingerprint)
 			})
-		}); err != nil {
+		}, nil); err != nil {
 			if errors.Is(err, errCompactFeedWorking) {
 				return workspace, err
 			}
@@ -801,6 +887,8 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		}
 	}
 	var feedErrors []error
+	ownerCount := c.rollingOwnerCount()
+	var digest hash.Hash
 	for _, uri := range uris {
 		id := compactSourceID(uri)
 		if _, seen := metadata[id]; seen {
@@ -816,13 +904,29 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			err = compactFeedFailure{compactFeedError(b.cfg.BlockLists, uri, err)}
 		case body != nil:
 			opened := false
+			if digest == nil {
+				digest = sha256.New()
+			}
+			digest.Reset()
 			err = diff(id, func() compactKeyPipe {
 				opened = true
-				return c.openRollingFeed(b.cfg.BlockLists, uri, body, nil)
+				return c.openRollingFeed(b.cfg.BlockLists, uri, body, nil, digest)
+			}, func(change *compactset.RollingChange) error {
+				if change == nil || change.Removes <= change.Adds {
+					delete(c.pendingFeedShrinks, id)
+					return nil
+				}
+				before, err := ownerCount(id)
+				if err != nil {
+					return err
+				}
+				return c.checkCompactFeedShrink(b.cfg.BlockLists, uri, id, digest, before, before-change.Removes+change.Adds)
 			})
 			if !opened {
 				_ = body.Close()
 			}
+		default:
+			delete(c.pendingFeedShrinks, id)
 		}
 		if err != nil {
 			if ctxErr := c.refreshContext.Err(); ctxErr != nil {
