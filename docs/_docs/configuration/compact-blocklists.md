@@ -54,6 +54,8 @@ files, including symlinks to those files. A dangling link anywhere in the tree
 or a root that is not a directory fails the scan rather than removing the
 current local rules. A rule in more than one source stays in the index until
 its last owner drops it.
+Malformed rows are skipped in remote feeds and local files. A remote response
+with malformed rows and no usable rules is rejected.
 Old copies saved by the map backend count as local rules too. Check for them
 before switching, or they can keep blocking entries that the remote feed has
 removed.
