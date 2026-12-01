@@ -402,8 +402,8 @@ rows:
 			continue
 		}
 		if !local {
-			if line[0] == '<' && !usable {
-				return skipped + 1, fmt.Errorf("feed returned an HTML or XML document")
+			if !usable && (line[0] == '<' || line[0] == '{') {
+				return skipped + 1, fmt.Errorf("feed returned an HTML, XML, or JSON document")
 			}
 			if line[0] == '[' || line[0] == '<' {
 				skipped++

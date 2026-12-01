@@ -1735,7 +1735,7 @@ func TestCompactRemoteHostsParsing(t *testing.T) {
 	if skipped, err := c.emitRollingResponse(&out, strings.NewReader(input)); err != nil || skipped != 5 || out.String() != expected {
 		t.Fatalf("parse = %q, skipped %d, error %v", out.String(), skipped, err)
 	}
-	for _, bad := range []string{"not-an-ip a.test\n", "double..dot\n", strings.Repeat("a", 64) + ".test", `bare\`, "<html>\nvalid.test\n</html>\n"} {
+	for _, bad := range []string{"not-an-ip a.test\n", "double..dot\n", strings.Repeat("a", 64) + ".test", `bare\`, "<html>\nvalid.test\n</html>\n", "{\n\"error\": \"temporarily unavailable\"\n}\n"} {
 		if _, err := scanRollingHosts(strings.NewReader(bad), bufio.NewWriter(io.Discard), false); err == nil {
 			t.Errorf("accepted malformed feed %q", bad)
 		}
