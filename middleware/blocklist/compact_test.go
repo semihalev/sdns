@@ -1527,7 +1527,7 @@ func TestParseCompactBlocklist(t *testing.T) {
 	}{
 		{name: "default"},
 		{name: "compact", extra: "blocklist_compact = true\n", compact: true, window: 24 * time.Hour},
-		{name: "explicit zero", extra: "blocklist_compact = true\nblocklist_refresh_interval = '30s'\nblocklist_checkpoint_window = '0s'\n", compact: true, poll: 30 * time.Second},
+		{name: "minimum poll and explicit zero checkpoint", extra: "blocklist_compact = true\nblocklist_refresh_interval = '1m'\nblocklist_checkpoint_window = '0s'\n", compact: true, poll: time.Minute},
 		{name: "equal paths", extra: "blocklist_compact = true\n", compact: true, wantError: "must be separate from blocklistdir"},
 		{name: "poll requires compact", extra: "blocklist_refresh_interval = '1s'\n", wantError: "blocklist_refresh_interval requires blocklist_compact"},
 		{name: "checkpoint requires compact", extra: "blocklist_checkpoint_window = '1s'\n", wantError: "blocklist_checkpoint_window requires blocklist_compact"},
