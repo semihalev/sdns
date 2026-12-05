@@ -1450,6 +1450,49 @@ func TestPipelineQueryerShadowCeiling(t *testing.T) {
 	}
 }
 
+// With one slot left under the shadow ceiling, lookups racing for it must
+// not all be refused: exactly one passes.
+func TestShadowQueryerCeilingLastSlotRace(t *testing.T) {
+	policy := RecursionWorkPolicy{
+		Mode:               RecursionWorkShadow,
+		MaxOutboundQueries: 4,
+		MaxInternalQueries: 2,
+	}
+	ceiling := int(policy.MaxInternalQueries) * shadowQueryerCeilingFactor
+	const racers = 16
+
+	for round := range 1000 {
+		ctx, _ := EnsureRecursionWork(context.Background(), policy)
+		for i := 1; i < ceiling; i++ {
+			if err := debitQueryerWork(ctx); err != nil {
+				t.Fatalf("round %d: debit %d: %v", round, i, err)
+			}
+		}
+		var (
+			start  sync.WaitGroup
+			done   sync.WaitGroup
+			mu     sync.Mutex
+			passed int
+		)
+		start.Add(1)
+		for range racers {
+			done.Go(func() {
+				start.Wait()
+				if debitQueryerWork(ctx) == nil {
+					mu.Lock()
+					passed++
+					mu.Unlock()
+				}
+			})
+		}
+		start.Done()
+		done.Wait()
+		if passed != 1 {
+			t.Fatalf("round %d: %d lookups passed the last slot, want 1", round, passed)
+		}
+	}
+}
+
 func TestPipelineQueryerPropagatesEnforcementAfterSubPipeline(t *testing.T) {
 	policy := RecursionWorkPolicy{
 		Mode:               RecursionWorkEnforce,
