@@ -1402,6 +1402,54 @@ func TestPipelineQueryerDebitsInternalWorkAndRejectsAtCap(t *testing.T) {
 	}
 }
 
+func TestPipelineQueryerShadowCeiling(t *testing.T) {
+	policy := RecursionWorkPolicy{
+		Mode:               RecursionWorkShadow,
+		MaxOutboundQueries: 4,
+		MaxInternalQueries: 2,
+	}
+	ceiling := int(policy.MaxInternalQueries) * shadowQueryerCeilingFactor
+
+	calls := 0
+	handler := HandlerFunc(func(_ context.Context, ch *Chain) {
+		calls++
+		reply := new(dns.Msg)
+		reply.SetReply(ch.Request.Msg())
+		_ = ch.Writer.WriteMsg(reply)
+	})
+	pipe := newPipeline(
+		[]Handler{handler},
+		map[string]Handler{handler.Name(): handler},
+		[]string{handler.Name()},
+		policy,
+	)
+	queryer := NewPipelineQueryer(pipe)
+	ctx, ledger := EnsureRecursionWork(context.Background(), policy)
+	req := recursionWorkTestRequest()
+
+	// Shadow lets the tree run past the budget itself, up to the ceiling.
+	for i := 1; i <= ceiling; i++ {
+		if _, err := queryer.Query(ctx, req); err != nil {
+			t.Fatalf("Query %d of %d: %v", i, ceiling, err)
+		}
+	}
+	_, err := queryer.Query(ctx, req)
+	var limitErr *RecursionWorkLimitError
+	if !errors.As(err, &limitErr) || limitErr.Kind != RecursionWorkInternalQuery || int(limitErr.Limit) != ceiling {
+		t.Fatalf("Query past the ceiling error = %v, want internal limit %d", err, ceiling)
+	}
+	if calls != ceiling {
+		t.Fatalf("handler calls = %d, want %d", calls, ceiling)
+	}
+	// The refusal fails that lookup only; shadow never fails the request.
+	if err := ledger.EnforcementError(); err != nil {
+		t.Fatalf("EnforcementError = %v, want nil in shadow mode", err)
+	}
+	if !ledger.Snapshot().InternalExhausted {
+		t.Fatal("internal budget crossing not recorded")
+	}
+}
+
 func TestPipelineQueryerPropagatesEnforcementAfterSubPipeline(t *testing.T) {
 	policy := RecursionWorkPolicy{
 		Mode:               RecursionWorkEnforce,

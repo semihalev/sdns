@@ -118,6 +118,9 @@ func (q *pipelineQueryer) Query(ctx context.Context, req *dns.Msg) (*dns.Msg, er
 	if err := DebitRecursionWork(ctx, RecursionWorkInternalQuery); err != nil {
 		return nil, err
 	}
+	if err := recursionWorkForUse(ctx).shadowQueryerCeiling(); err != nil {
+		return nil, err
+	}
 	ctx = context.WithValue(ctx, queryerDepthKey, depth+1)
 
 	// The BufferWriter is propagated as internal via its
