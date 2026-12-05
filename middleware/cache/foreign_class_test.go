@@ -4,9 +4,11 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/config"
+	"github.com/semihalev/sdns/internal/lease"
 	"github.com/semihalev/sdns/internal/mock"
 	"github.com/semihalev/sdns/middleware"
 )
@@ -83,4 +85,52 @@ func TestForeignClassRecordsAreDropped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A prefetch refresh and the resolver's own store write reach the Store
+// directly, past ResponseWriter.WriteMsg. The class rule holds there too.
+func TestForeignClassDroppedOnDirectStoreWrites(t *testing.T) {
+	q := dns.Question{Name: "mixed.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	key := CacheKey{Question: q}.Hash()
+	mixed := func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion(q.Name, q.Qtype)
+		m.Response = true
+		m.Answer = []dns.RR{
+			&dns.A{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+				A:   net.ParseIP("192.0.2.1").To4(),
+			},
+			&dns.A{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassCHAOS, Ttl: 300},
+				A:   net.ParseIP("198.51.100.66").To4(),
+			},
+		}
+		return m
+	}
+	onlyIN := func(t *testing.T, s *Store, what string) {
+		t.Helper()
+		entry, ok := s.LookupByKey(key)
+		if !ok {
+			t.Fatalf("%s: nothing stored", what)
+		}
+		got := entry.storedMsg().Answer
+		if len(got) != 1 || got[0].Header().Class != dns.ClassINET {
+			t.Fatalf("%s: stored answer %v, want the IN record alone", what, got)
+		}
+	}
+
+	s := NewStore(
+		NewPositiveCache(1024, minTTL, maxTTL, &CacheMetrics{}),
+		NewNegativeCache(1024, minTTL, time.Hour, &CacheMetrics{}),
+		CacheConfig{},
+	)
+	s.SetFromResponseWithCut(mixed(), false, lease.Lease{})
+	onlyIN(t, s, "direct write")
+
+	current, _ := s.LookupByKey(key)
+	if !s.ReplaceIfCurrent(key, current, mixed(), lease.Lease{}) {
+		t.Fatal("refresh of the current entry was not stored")
+	}
+	onlyIN(t, s, "refresh")
 }

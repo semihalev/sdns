@@ -2353,6 +2353,9 @@ func filterCacheableAnswer(res *dns.Msg) *dns.Msg {
 // is the UDP payload size. The common shape, nothing to drop, passes
 // through untouched.
 func dropForeignClass(res *dns.Msg) *dns.Msg {
+	if len(res.Question) == 0 {
+		return res
+	}
 	qclass := res.Question[0].Qclass
 	if qclass == dns.ClassANY {
 		return res
