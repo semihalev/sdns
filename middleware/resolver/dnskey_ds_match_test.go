@@ -87,7 +87,7 @@ func TestVerifyDNSSECCachedDNSKEYSignedByKeyWithoutDS(t *testing.T) {
 			if tc.secure && (!ok || err != nil) {
 				t.Fatalf("verifyDNSSEC = (%v, %v), want secure", ok, err)
 			}
-			if !tc.secure && ok {
+			if !tc.secure && (ok || err == nil) {
 				t.Fatalf("verifyDNSSEC = (%v, %v), want bogus", ok, err)
 			}
 		})
@@ -187,7 +187,7 @@ func TestVerifyDNSSECMixedCaseDNSKEYQuestion(t *testing.T) {
 	var store middleware.Store = &cannedDNSSECStore{byQtype: map[uint16]*dns.Msg{dns.TypeDNSKEY: cached}}
 	r.store.Store(&store)
 
-	if ok, err := r.verifyDNSSEC(context.Background(), zone, zone, resp, parentDS); ok {
+	if ok, err := r.verifyDNSSEC(context.Background(), zone, zone, resp, parentDS); ok || err == nil {
 		t.Fatalf("mixed-case DNSKEY response signed by a key without a DS: verifyDNSSEC = (%v, %v), want bogus", ok, err)
 	}
 }

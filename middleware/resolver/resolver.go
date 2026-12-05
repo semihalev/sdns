@@ -1862,7 +1862,7 @@ mainloop:
 				left--
 
 				if res.err != nil {
-					if errors.Is(res.err, errTruncated) {
+					if errors.Is(res.err, errTruncated) || errors.Is(res.err, errEDNSRefused) {
 						if left > 0 {
 							continue fallbackloop
 						}
@@ -2201,6 +2201,14 @@ func (r *Resolver) queryServer(ctx context.Context, rs *resolveState, interrupts
 			// answer and must not win the race ahead of a peer completing
 			// TCP fallback.
 			err = errTruncated
+			resp = nil
+		}
+		if isProbe(exchangeCtx) && resp != nil && resp.Rcode == dns.RcodeFormatError && reqCopy.IsEdns0() != nil {
+			// Likewise a FORMERR to our EDNS: the lookup path asks again
+			// without it, the probe stops at the round trip. That reply,
+			// often with no question at all, is no answer to return to the
+			// client or to cache.
+			err = errEDNSRefused
 			resp = nil
 		}
 		res.resp = resp

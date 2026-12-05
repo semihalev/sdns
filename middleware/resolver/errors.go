@@ -51,6 +51,10 @@ var (
 		Code:    dns.ExtendedErrorCodeOther,
 		Message: "Response truncated",
 	}
+	errEDNSRefused = &dnsutil.EDEError{
+		Code:    dns.ExtendedErrorCodeOther,
+		Message: "EDNS query refused",
+	}
 )
 
 // NewNetworkError creates a network error with EDE information.

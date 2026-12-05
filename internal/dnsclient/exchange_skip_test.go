@@ -44,8 +44,11 @@ func TestExchange_UDP_SkipsInjectedDatagrams(t *testing.T) {
 	wrongQ.Response = true
 	wrongQ.Id = req.Id
 
-	// A full header claiming one answer record that is not there.
-	broken := []byte{0x12, 0x34, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0}
+	// A header claiming one question whose name runs past the end.
+	broken := []byte{0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x'}
+	if err := new(dns.Msg).Unpack(broken); err == nil {
+		t.Fatal("the unparsable datagram unpacks")
+	}
 
 	query := skipReq() // our own query echoed back, QR clear
 

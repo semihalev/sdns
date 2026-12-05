@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -237,6 +238,62 @@ func TestAProbeAlwaysLeavesAMeasurement(t *testing.T) {
 					map[bool]string{true: "a prompt answer", false: "a timeout"}[fast])
 			}
 		})
+	}
+}
+
+// A probe stops at a FORMERR to its EDNS query where the lookup path
+// would ask again without EDNS, so that reply, here a bare one with no
+// question, is only a measurement. It must not come back as a response
+// the lookup could hand to the client when no other authority answers.
+func TestAProbeFormErrIsNotAResponse(t *testing.T) {
+	packet, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, addr, readErr := packet.ReadFrom(buf)
+			if readErr != nil {
+				return
+			}
+			req := new(dns.Msg)
+			if req.Unpack(buf[:n]) != nil {
+				continue
+			}
+			bare := new(dns.Msg)
+			bare.Id = req.Id
+			bare.Response = true
+			bare.Rcode = dns.RcodeFormatError
+			out, packErr := bare.Pack()
+			if packErr != nil {
+				continue
+			}
+			_, _ = packet.WriteTo(out, addr)
+		}
+	}()
+
+	r := probeResolver(1)
+	server := authority.NewServer(packet.LocalAddr().String(), authority.IPv4)
+
+	req := new(dns.Msg)
+	req.SetQuestion("probe.example.", dns.TypeA)
+	req.SetEdns0(dnsutil.DefaultMsgSize, false)
+
+	results := make(chan lookupResult, 1)
+	r.maxConcurrent <- struct{}{}
+	r.queryServer(context.Background(), &resolveState{}, nil, req.Id, req.Copy(), server, results, true)
+
+	res := <-results
+	if res.resp != nil {
+		t.Fatalf("the probe's FORMERR came back as a response: %v", res.resp)
+	}
+	if !errors.Is(res.err, errEDNSRefused) {
+		t.Fatalf("err = %v, want errEDNSRefused", res.err)
+	}
+	if server.SmoothedRTT() == 0 {
+		t.Fatal("the probe recorded no round trip")
 	}
 }
 
