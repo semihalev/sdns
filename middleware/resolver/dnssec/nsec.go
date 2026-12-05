@@ -13,6 +13,10 @@ import (
 // delegation name and whose type bitmap contains NS but neither DS nor
 // SOA. Anything looser would let a malicious parent strip the DS from a
 // signed child and have the resolver treat the child as insecure.
+//
+// ErrNSECNSMissing means the set proves the name exists in the zone and
+// is not a delegation: an NSEC owned by it without the NS bit, or, for an
+// empty non-terminal, an NSEC covering it whose next name lies below it.
 func VerifyDelegationNSEC(delegation string, nsecSet []dns.RR) error {
 	delegation = strings.ToLower(dns.Fqdn(delegation))
 	for _, rr := range nsecSet {
@@ -27,6 +31,16 @@ func VerifyDelegationNSEC(delegation string, nsecSet []dns.RR) error {
 			return ErrNSECBadDelegation
 		}
 		return nil
+	}
+	// Empty non-terminal (RFC 4035 §3.1.3): it owns no NSEC, the chain
+	// steps from before it straight to one of its descendants.
+	for _, rr := range nsecSet {
+		nsec := rr.(*dns.NSEC)
+		next := nsec.NextDomain
+		if nsecCovers(nsec.Header().Name, next, delegation) &&
+			canonicalNameCompare(next, delegation) != 0 && dns.IsSubDomain(delegation, next) {
+			return ErrNSECNSMissing
+		}
 	}
 	return ErrNSECMissingCoverage
 }

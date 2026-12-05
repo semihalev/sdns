@@ -382,6 +382,60 @@ func TestHermeticDNSSECInsecureDelegation(t *testing.T) {
 	}
 }
 
+// TestHermeticDNSSECCoHostedInsecureChild is a signed parent serving, from
+// the same server, an unsigned child zone delegated below an empty
+// non-terminal: no referral is crossed, so the resolver has to find the cut
+// itself by asking for the DS at each label. The empty non-terminal is no
+// cut and its proof is the NSEC covering it; the child's proof is the NSEC
+// with NS and without DS. The answer is insecure, served without AD.
+func TestHermeticDNSSECCoHostedInsecureChild(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		childNS  bool
+		wantCode int
+	}{
+		{"proven insecure delegation", true, dns.RcodeSuccess},
+		// The same unsigned answer, but the parent proves the child label
+		// is an ordinary name of its own: signatures were stripped.
+		{"stripped signatures", false, dns.RcodeServerFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			net := newHermeticNet(t)
+			zone := net.Delegate("parent.test.")
+			qname := "c-1.hsd1.mo.parent.test."
+			zone.ServeUnsigned(mustRR(t, qname+" 300 IN A 192.0.2.31"))
+			zone.ServeEmptyNonTerminals(qname)
+
+			// mo.parent.test. owns no NSEC: the chain steps from the apex
+			// straight to the child below it.
+			ent := &dns.NSEC{
+				Hdr:        dns.RR_Header{Name: "parent.test.", Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 3600},
+				NextDomain: "hsd1.mo.parent.test.",
+				TypeBitMap: []uint16{dns.TypeNS, dns.TypeSOA, dns.TypeRRSIG, dns.TypeNSEC, dns.TypeDNSKEY},
+			}
+			zone.server.proveAbsent("mo.parent.test.", dns.TypeDS, ent, zone.key.sign(t, []dns.RR{ent}))
+
+			present := []uint16{dns.TypeA}
+			if tc.childNS {
+				present = []uint16{dns.TypeNS}
+			}
+			denyType(t, zone.server, zone.key, "hsd1.mo.parent.test.", "zz.hsd1.mo.parent.test.", dns.TypeDS, present...)
+
+			resp := hermeticAsk(t, net.Handler(), qname, dns.TypeA)
+
+			if resp.Rcode != tc.wantCode {
+				t.Fatalf("rcode = %s, want %s", dns.RcodeToString[resp.Rcode], dns.RcodeToString[tc.wantCode])
+			}
+			if resp.AuthenticatedData {
+				t.Fatal("an unsigned answer must not be reported as authenticated")
+			}
+			if zone.asked("hsd1.mo.parent.test.", dns.TypeDS) == 0 {
+				t.Fatal("the DS at the child label was never asked, so the cut was never looked for")
+			}
+		})
+	}
+}
+
 // TestHermeticDNSSECNODATA covers a signed negative answer for a name that
 // exists without the queried type, the shape Test_resolverNSEC3nodataerror
 // used a third-party zone for.
