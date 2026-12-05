@@ -28,6 +28,9 @@ type doh3Listener struct {
 	maxConns int64
 	conns    atomic.Int64
 	jobs     chan struct{}
+	// readTimeout bounds reading a request once it holds a slot, and
+	// writeTimeout serving it whole, the resolution included.
+	readTimeout, writeTimeout time.Duration
 
 	mu      sync.Mutex
 	srv     *http3.Server
@@ -38,7 +41,13 @@ type doh3Listener struct {
 }
 
 func newDOH3Listener(addrs []string, h http.Handler, certs certProvider, plan resourcePlan) *doh3Listener {
-	d := &doh3Listener{addrs: addrs, certs: certs, maxConns: int64(max(plan.doh3Conns, 1)), jobs: make(chan struct{}, max(plan.doh3Jobs, 1))}
+	d := &doh3Listener{
+		addrs: addrs, certs: certs,
+		maxConns: int64(max(plan.doh3Conns, 1)), jobs: make(chan struct{}, max(plan.doh3Jobs, 1)),
+		// A body fits the stream's receive window, so a client sends it
+		// in one flight; the write bound is DoH over TCP's WriteTimeout.
+		readTimeout: 5 * time.Second, writeTimeout: 30 * time.Second,
+	}
 	d.handler = d.limit(h)
 	return d
 }
@@ -71,12 +80,17 @@ func (d *doh3Listener) underLoad(net.Addr) bool {
 
 // limit serves a request only while a job slot is free, and answers 503
 // at once otherwise, before the request's body is read: the plan prices
-// each slot, not each of the streams every connection may open.
+// each slot, not each of the streams every connection may open. A
+// request holding a slot has its stream's deadlines set, so a client
+// that stalls its body or stops reading the reply cannot keep the slot.
 func (d *doh3Listener) limit(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case d.jobs <- struct{}{}:
 			defer func() { <-d.jobs }()
+			rc, now := http.NewResponseController(w), time.Now()
+			_ = rc.SetReadDeadline(now.Add(d.readTimeout))
+			_ = rc.SetWriteDeadline(now.Add(d.writeTimeout))
 			h.ServeHTTP(w, r)
 		default:
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
@@ -112,10 +126,10 @@ func (d *doh3Listener) Bind(ctx context.Context) error {
 		// Cap per-connection streams so a single client can't
 		// monopolise the server by opening every stream the
 		// default (100) allows and parking them. DoH3 is a
-		// request/response protocol, 32 concurrent queries per
-		// connection is plenty for any real client and leaves
-		// ample headroom for normal pipelining.
-		MaxIncomingStreams:    32,
+		// request/response protocol, 16 concurrent queries per
+		// connection is plenty for any real client, and each open
+		// stream is priced in the plan (doh3StreamBytes).
+		MaxIncomingStreams:    doh3Streams,
 		MaxIncomingUniStreams: 8,
 		// 5m idle covers keep-alive patterns for real DoH3
 		// clients (Firefox, Chrome) without letting dead

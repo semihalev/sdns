@@ -72,8 +72,16 @@ const (
 	// doh3ConnBytes: one held HTTP/3 connection, its QUIC state plus the
 	// HTTP/3 control streams and QPACK tables, measured at about 140KB of
 	// RSS each over 128 idle connections and rounded up, plus the stream
-	// data its receive window lets a client park unread.
-	doh3ConnBytes = 160<<10 + doh3ConnWindow
+	// data its receive window lets a client park unread, plus the request
+	// streams it may hold open.
+	doh3ConnBytes = 160<<10 + doh3ConnWindow + doh3Streams*doh3StreamBytes
+	// doh3Streams is the request streams a connection may hold open at
+	// once. quic-go reads each one's headers into a buffer of its own,
+	// with a goroutine per stream, before the request reaches a job slot:
+	// doh3StreamBytes prices that, the header block (16KB at most), its
+	// decoded fields and the goroutine.
+	doh3Streams     = 16
+	doh3StreamBytes = 16<<10 + 16<<10 + 8<<10
 	// doh3ConnWindow and doh3StreamWindow are the QUIC receive windows:
 	// a stream fits the largest request, its headers (16KB) and body
 	// (64KB) with framing, and a connection one such stream beside small

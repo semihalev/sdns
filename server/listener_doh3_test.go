@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"testing"
@@ -148,6 +149,56 @@ func TestDoH3RequestCap(t *testing.T) {
 	close(release)
 	if err := <-first; err != nil {
 		t.Fatalf("first request: %v", err)
+	}
+}
+
+// A request whose body stalls holds its slot only until the read
+// deadline: the next request is served, not answered 503.
+func TestDoH3StalledBodyGivesSlotBack(t *testing.T) {
+	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
+	readBody := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+	})
+	d := newDOH3Listener([]string{"127.0.0.1:0"}, readBody, certs, resourcePlan{doh3Conns: 4, doh3Jobs: 1})
+	d.readTimeout = 200 * time.Millisecond
+	addr := serveListener(t, d)[0]
+
+	insecure := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // loopback test server
+	rt := &http3.Transport{TLSClientConfig: insecure}
+	defer rt.Close()
+	c := &http.Client{Transport: rt, Timeout: 3 * time.Second}
+
+	// The body's first bytes arrive, the rest never does. The client has
+	// no timeout of its own: only the server may end the request.
+	body, stall := io.Pipe()
+	defer stall.Close()
+	go func() {
+		resp, err := (&http.Client{Transport: rt}).Post("https://"+addr+"/", "application/dns-message", body)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	if _, err := stall.Write([]byte{0, 1}); err != nil {
+		t.Fatalf("write body: %v", err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); len(d.jobs) != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stalled request never took the slot")
+		}
+	}
+
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		resp, err := c.Get("https://" + addr + "/")
+		if err != nil {
+			t.Fatalf("next request: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a stalled body kept the slot: next request got %d", resp.StatusCode)
+		}
 	}
 }
 
