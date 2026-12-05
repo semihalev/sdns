@@ -1641,6 +1641,17 @@ func TestValidateOutboundIPv6ListSkippedWhole(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsSubMinuteBlocklistRefresh(t *testing.T) {
+	cfg := &Config{
+		Directory:                t.TempDir(),
+		BlocklistCompact:         true,
+		BlocklistRefreshInterval: Duration{Duration: time.Minute - time.Nanosecond},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "blocklist_refresh_interval must be 0s or at least 1m") {
+		t.Fatalf("Validate() = %v; want a sub-minute refresh interval error", err)
+	}
+}
+
 func TestValidateDefaultBlocklistDir(t *testing.T) {
 	dir := t.TempDir()
 
