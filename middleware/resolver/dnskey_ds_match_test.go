@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -442,6 +443,46 @@ func TestVerifyDNSSECSameTagKSKsStopAtFirstProof(t *testing.T) {
 	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
 	if !ok || err != nil {
 		t.Fatalf("verifyDNSSEC with one DS digest = (%v, %v), want secure", ok, err)
+	}
+	if got := ledger.Snapshot().DSDigests; got != 1 {
+		t.Fatalf("DS digests = %d, want 1", got)
+	}
+}
+
+// A same-tag key the DS rejects still counts as a candidate: with
+// max_dnskey_candidates=1 the second key is not digested, however many
+// DS digests the request has left.
+func TestVerifyDNSSECSameTagCandidateCapBoundsDSDigests(t *testing.T) {
+	zone := "example.test."
+	byTag := make(map[uint16]*dns.DNSKEY)
+	privs := make(map[*dns.DNSKEY]crypto.PrivateKey)
+	var a, b *dns.DNSKEY
+	for keygens := 0; a == nil; keygens++ {
+		if keygens > 50000 {
+			t.Fatal("no two keys shared a tag")
+		}
+		k, priv := makeZoneKeyRes(t, zone)
+		privs[k] = priv
+		if other, found := byTag[k.KeyTag()]; found {
+			a, b = other, k
+		}
+		byTag[k.KeyTag()] = k
+	}
+	keys := []dns.RR{a, b}
+	ds := a.ToDS(dns.SHA256)
+	ds.Digest = strings.Repeat("0", len(ds.Digest)) // matches neither key
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, a, privs[a], keys))
+
+	policy := dsWorkPolicy(8, 8)
+	policy.MaxDNSKEYCandidates = 1
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), policy)
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, []dns.RR{ds})
+	if ok || !dnssec.IsWorkError(err) {
+		t.Fatalf("verifyDNSSEC over the candidate cap = (%v, %v), want a work error", ok, err)
 	}
 	if got := ledger.Snapshot().DSDigests; got != 1 {
 		t.Fatalf("DS digests = %d, want 1", got)

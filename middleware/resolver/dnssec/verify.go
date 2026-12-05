@@ -761,19 +761,24 @@ func verifyOneSigTrusted(
 	var lastErr error = ErrMissingDNSKEY
 	var candidateUsed uint32
 	for _, k := range eligible {
+		if work != nil {
+			if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
+				return wrapWorkError(err)
+			}
+		}
 		if trust != nil {
+			// A key trust rejects was still a candidate: it may have cost
+			// a DS digest, so it counts toward the same-tag cap.
 			if err := trust(k); err != nil {
 				if IsWorkError(err) {
 					return err
 				}
+				candidateUsed++
 				lastErr = err
 				continue
 			}
 		}
 		if work != nil {
-			if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
-				return wrapWorkError(err)
-			}
 			if err := work.CheckRRsetSignature(*rrsetUsed); err != nil {
 				return wrapWorkError(err)
 			}
