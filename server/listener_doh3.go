@@ -59,6 +59,16 @@ func (d *doh3Listener) admit(ctx context.Context, _ *quic.ClientInfo) (context.C
 	return ctx, nil
 }
 
+// underLoad sends a Retry to a client without an address token once
+// half the bound is held. admit runs on a connection's first packet, so
+// without this an Initial spoofed from any address, with no way to
+// answer, would hold a place for the whole handshake timeout. Past
+// half, only a client that receives at its address gets to admit; the
+// Retry costs it a round trip and 0-RTT.
+func (d *doh3Listener) underLoad(net.Addr) bool {
+	return d.conns.Load() >= d.maxConns/2
+}
+
 // limit serves a request only while a job slot is free, and answers 503
 // at once otherwise, before the request's body is read: the plan prices
 // each slot, not each of the streams every connection may open.
@@ -124,7 +134,7 @@ func (d *doh3Listener) Bind(ctx context.Context) error {
 	// never meets settings other than the ones that issued it.
 	h3TLS := http3.ConfigureTLSConfig(tlsConfig)
 	for _, pc := range pcs {
-		tr := &quic.Transport{Conn: pc, ConnContext: d.admit}
+		tr := &quic.Transport{Conn: pc, ConnContext: d.admit, VerifySourceAddress: d.underLoad}
 		ln, err := tr.ListenEarly(h3TLS, quicConfig)
 		if err != nil {
 			for _, tr := range d.trs {

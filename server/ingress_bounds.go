@@ -390,6 +390,8 @@ func computeResourcePlan(in planInputs) resourcePlan {
 		doqConns = min(max(doqConns, connsFloor), maxDoQConns)
 	}
 	// DoH3: the same split, connections and the requests served at once.
+	// The ceilings are DoQ's on purpose: jobs, like DoQ's, past the
+	// resolver's own in-flight bound wait on it, not on the front door.
 	var doh3Conns, doh3Jobs int
 	if in.doh3 {
 		doh3Jobs = int(streamAllowance / 2 / doh3JobBytes)

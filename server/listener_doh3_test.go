@@ -51,34 +51,63 @@ func firstInitial(t *testing.T) []byte {
 
 // A connection counts from its first packet, so one whose ClientHello
 // never finishes arriving takes a place too, for as long as the server
-// keeps its handshake state.
+// keeps its handshake state. Past half the bound, only a client that
+// answers a Retry is counted.
 func TestDoH3ConnectionCapCountsHandshakes(t *testing.T) {
 	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
 	httpOK := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
-	d := newDOH3Listener([]string{"127.0.0.1:0"}, httpOK, certs, resourcePlan{doh3Conns: 1})
+	d := newDOH3Listener([]string{"127.0.0.1:0"}, httpOK, certs, resourcePlan{doh3Conns: 4})
 	addr := serveListener(t, d)[0]
 
-	half, err := net.Dial("udp", addr)
-	if err != nil {
-		t.Fatalf("dial udp: %v", err)
+	// sendHalf sends one half handshake from a socket of its own, so
+	// each is a connection of its own.
+	sendHalf := func() net.Conn {
+		half, err := net.Dial("udp", addr)
+		if err != nil {
+			t.Fatalf("dial udp: %v", err)
+		}
+		t.Cleanup(func() { _ = half.Close() })
+		if _, err := half.Write(firstInitial(t)); err != nil {
+			t.Fatalf("send Initial: %v", err)
+		}
+		return half
 	}
-	defer half.Close()
-	if _, err := half.Write(firstInitial(t)); err != nil {
-		t.Fatalf("send Initial: %v", err)
-	}
-	for deadline := time.Now().Add(3 * time.Second); d.conns.Load() != 1; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("a connection whose ClientHello is half sent was not counted")
+
+	// Under half the bound, a half handshake is let in and counted.
+	for want := int64(1); want <= 2; want++ {
+		sendHalf()
+		for deadline := time.Now().Add(3 * time.Second); d.conns.Load() != want; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("a connection whose ClientHello is half sent was not counted: %d held, want %d", d.conns.Load(), want)
+			}
 		}
 	}
 
+	// From half the bound, an Initial without a token gets a Retry and
+	// takes no place: spoofed Initials cannot fill the rest.
+	half := sendHalf()
+	buf := make([]byte, 2048)
+	_ = half.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := half.Read(buf)
+	if err != nil {
+		t.Fatalf("no reply to an Initial past half the bound: %v", err)
+	}
+	if n == 0 || buf[0]&0x80 == 0 || (buf[0]&0x30)>>4 != 3 {
+		t.Fatalf("reply to an Initial past half the bound is not a Retry: first byte %#x", buf[0])
+	}
+	if got := d.conns.Load(); got != 2 {
+		t.Fatalf("%d connections held after a Retry, want 2", got)
+	}
+
+	// A client that receives at its address passes the Retry.
 	insecure := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // loopback test server
 	rt := &http3.Transport{TLSClientConfig: insecure}
 	defer rt.Close()
-	_, err = (&http.Client{Transport: rt, Timeout: 3 * time.Second}).Get("https://" + addr + "/")
-	if !refused(err) {
-		t.Fatalf("a connection beside a half handshake: got %v, want CONNECTION_REFUSED", err)
+	resp, err := (&http.Client{Transport: rt, Timeout: 3 * time.Second}).Get("https://" + addr + "/")
+	if err != nil {
+		t.Fatalf("a real client past half the bound: %v", err)
 	}
+	_ = resp.Body.Close()
 }
 
 // Requests beyond the plan's jobs are answered 503 at once instead of
