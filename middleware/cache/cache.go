@@ -1993,6 +1993,10 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 		ctx = context.Background()
 	}
 
+	// Before anything reads the records: a CNAME of another class must not
+	// be chased, nor a record of another class stored under this key.
+	res = dropForeignClass(res)
+
 	// Resolution failures live in the dedicated RFC 9520 cache. They bypass
 	// ordinary CacheEntry handling entirely: no CNAME chase, no prefetch, no
 	// RR TTL, and no replay of an upstream EDE. The first response is still
@@ -2339,6 +2343,43 @@ func filterCacheableAnswer(res *dns.Msg) *dns.Msg {
 
 	filtered := *res
 	filtered.Answer = answer
+	return &filtered
+}
+
+// dropForeignClass removes the answer and authority records whose class is
+// not the question's. An upstream has no business sending them, and kept
+// they would be served, cached under the question's key, and, a CNAME,
+// followed. The additional section is left alone: the OPT record's class
+// is the UDP payload size. The common shape, nothing to drop, passes
+// through untouched.
+func dropForeignClass(res *dns.Msg) *dns.Msg {
+	qclass := res.Question[0].Qclass
+	if qclass == dns.ClassANY {
+		return res
+	}
+	foreign := func(rrs []dns.RR) bool {
+		for _, rr := range rrs {
+			if rr.Header().Class != qclass {
+				return true
+			}
+		}
+		return false
+	}
+	if !foreign(res.Answer) && !foreign(res.Ns) {
+		return res
+	}
+	keep := func(rrs []dns.RR) []dns.RR {
+		out := make([]dns.RR, 0, len(rrs))
+		for _, rr := range rrs {
+			if rr.Header().Class == qclass {
+				out = append(out, rr)
+			}
+		}
+		return out
+	}
+	filtered := *res
+	filtered.Answer = keep(res.Answer)
+	filtered.Ns = keep(res.Ns)
 	return &filtered
 }
 
