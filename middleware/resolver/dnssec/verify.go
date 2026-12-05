@@ -375,7 +375,7 @@ func runDSDigestMatch(
 // error, expired) only causes the RRset to fail if no sibling signature
 // succeeds.
 func VerifyRRSIG(signer string, keys map[uint16][]*dns.DNSKEY, msg *dns.Msg) (bool, error) {
-	return verifyRRSIGWithWork(signer, keys, msg, nil)
+	return verifyRRSIGWithWork(signer, keys, msg, nil, nil)
 }
 
 // VerifyRRSIGWithWork is VerifyRRSIG with request-tree signature work
@@ -387,7 +387,25 @@ func VerifyRRSIGWithWork(
 	msg *dns.Msg,
 	work SignatureWork,
 ) (bool, error) {
-	return verifyRRSIGWithWork(signer, keys, msg, work)
+	return verifyRRSIGWithWork(signer, keys, msg, work, nil)
+}
+
+// VerifyRRSIGTrustedWithWork is VerifyRRSIGWithWork where a key signs
+// only once trust accepts it, asked just before that key's signature
+// check, after every check of the signature alone (validity period,
+// algorithm, covered RRset). A DNSKEY RRset is authenticated only by a
+// key its parent DS points at (RFC 4035 §5.2): with trust matching the
+// key against the DS, a key is digested only when its signature is next
+// to be tried, and an expired signature costs no digest. A trust error
+// skips the key like a failed signature; a work error ends the check.
+func VerifyRRSIGTrustedWithWork(
+	signer string,
+	keys map[uint16][]*dns.DNSKEY,
+	msg *dns.Msg,
+	work SignatureWork,
+	trust func(*dns.DNSKEY) error,
+) (bool, error) {
+	return verifyRRSIGWithWork(signer, keys, msg, work, trust)
 }
 
 func verifyRRSIGWithWork(
@@ -395,6 +413,7 @@ func verifyRRSIGWithWork(
 	keys map[uint16][]*dns.DNSKEY,
 	msg *dns.Msg,
 	work SignatureWork,
+	trust func(*dns.DNSKEY) error,
 ) (bool, error) {
 	if len(keys) == 0 {
 		return false, ErrMissingDNSKEY
@@ -547,7 +566,7 @@ func verifyRRSIGWithWork(
 		verified := false
 		var rrsetUsed uint32
 		for _, sig := range sigList {
-			if err := verifyOneSigWithWork(keys, set, sig, work, &rrsetUsed); err != nil {
+			if err := verifyOneSigTrusted(keys, set, sig, work, &rrsetUsed, trust); err != nil {
 				if IsWorkError(err) {
 					return false, err
 				}
@@ -679,6 +698,19 @@ func verifyOneSigWithWork(
 	work SignatureWork,
 	rrsetUsed *uint32,
 ) error {
+	return verifyOneSigTrusted(keys, set, sig, work, rrsetUsed, nil)
+}
+
+// verifyOneSigTrusted is verifyOneSigWithWork that, with trust set,
+// tries a key only once trust accepts it.
+func verifyOneSigTrusted(
+	keys map[uint16][]*dns.DNSKEY,
+	set []dns.RR,
+	sig *dns.RRSIG,
+	work SignatureWork,
+	rrsetUsed *uint32,
+	trust func(*dns.DNSKEY) error,
+) error {
 	candidates, ok := keys[sig.KeyTag]
 	if !ok || len(candidates) == 0 {
 		return ErrMissingDNSKEY
@@ -729,6 +761,15 @@ func verifyOneSigWithWork(
 	var lastErr error = ErrMissingDNSKEY
 	var candidateUsed uint32
 	for _, k := range eligible {
+		if trust != nil {
+			if err := trust(k); err != nil {
+				if IsWorkError(err) {
+					return err
+				}
+				lastErr = err
+				continue
+			}
+		}
 		if work != nil {
 			if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
 				return wrapWorkError(err)

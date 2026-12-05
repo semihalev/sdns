@@ -5,11 +5,13 @@ import (
 	"crypto"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/config"
 	"github.com/semihalev/sdns/internal/dnsutil"
 	"github.com/semihalev/sdns/middleware"
+	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 )
 
 // GHSA-9j6c-f37f-262f: a DNSKEY RRset is authenticated only by a
@@ -290,6 +292,159 @@ func TestVerifyDNSSECDoubleSignedRolloverStopsAtFirstProof(t *testing.T) {
 	snap := ledger.Snapshot()
 	if snap.DSDigests != 1 || snap.SignatureChecks != 1 {
 		t.Fatalf("DS digests = %d, signature checks = %d, want 1 and 1", snap.DSDigests, snap.SignatureChecks)
+	}
+}
+
+// dsWorkPolicy enforces the budgets the DNSKEY DS check spends, with
+// room left in the others.
+func dsWorkPolicy(dsDigests, rrsetChecks uint32) middleware.RecursionWorkPolicy {
+	return middleware.RecursionWorkPolicy{
+		Mode:                    middleware.RecursionWorkEnforce,
+		MaxDNSKEYCandidates:     4,
+		MaxRRsetSignatureChecks: rrsetChecks,
+		MaxSignatureChecks:      8,
+		MaxDSDigests:            dsDigests,
+		MaxNSEC3Hashes:          8,
+		MaxConcurrentCrypto:     1,
+	}
+}
+
+// orderedKSKs returns two KSKs of zone, the first with the lower tag,
+// so the first is the one whose signature is tried first.
+func orderedKSKs(t *testing.T, zone string) (first *dns.DNSKEY, firstPriv crypto.PrivateKey, second *dns.DNSKEY, secondPriv crypto.PrivateKey) {
+	t.Helper()
+	for {
+		first, firstPriv = makeZoneKeyRes(t, zone)
+		second, secondPriv = makeZoneKeyRes(t, zone)
+		if first.KeyTag() > second.KeyTag() {
+			first, firstPriv, second, secondPriv = second, secondPriv, first, firstPriv
+		}
+		if first.KeyTag() != second.KeyTag() {
+			return
+		}
+	}
+}
+
+// An expired signature costs no DS digest: in a rollover where the old
+// KSK's signature, tried first, has expired and the new one's is valid,
+// the one digest allowed goes to the new key.
+func TestVerifyDNSSECExpiredSignatureSpendsNoDSDigest(t *testing.T) {
+	zone := "example.test."
+	oldKSK, oldPriv, newKSK, newPriv := orderedKSKs(t, zone)
+	parentDS := []dns.RR{oldKSK.ToDS(dns.SHA256), newKSK.ToDS(dns.SHA256)}
+	keys := []dns.RR{oldKSK, newKSK}
+
+	expired := signRRSetRes(t, oldKSK, oldPriv, keys)
+	expired.Inception = uint32(time.Now().Add(-48 * time.Hour).Unix())  //nolint:gosec // G115 - RFC 4034 serial-arithmetic timestamp
+	expired.Expiration = uint32(time.Now().Add(-24 * time.Hour).Unix()) //nolint:gosec // G115 - RFC 4034 serial-arithmetic timestamp
+	if err := expired.Sign(oldPriv.(crypto.Signer), keys); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), expired, signRRSetRes(t, newKSK, newPriv, keys))
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), dsWorkPolicy(1, 8))
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+	if !ok || err != nil {
+		t.Fatalf("verifyDNSSEC with one DS digest = (%v, %v), want secure", ok, err)
+	}
+	if got := ledger.Snapshot().DSDigests; got != 1 {
+		t.Fatalf("DS digests = %d, want 1", got)
+	}
+}
+
+// One RRset's signature checks are counted across every key tried on
+// it: a bad signature from the first KSK and a good one from the second
+// are two checks of one RRset, over a limit of one.
+func TestVerifyDNSSECRRsetSignatureLimitSpansKeys(t *testing.T) {
+	zone := "example.test."
+	firstKSK, _, secondKSK, secondPriv := orderedKSKs(t, zone)
+	parentDS := []dns.RR{firstKSK.ToDS(dns.SHA256), secondKSK.ToDS(dns.SHA256)}
+	keys := []dns.RR{firstKSK, secondKSK}
+
+	// Signed by the second key's private key under the first key's tag,
+	// it fails the first key's public-key check.
+	bad := signRRSetRes(t, secondKSK, secondPriv, keys)
+	bad.KeyTag = firstKSK.KeyTag()
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), bad, signRRSetRes(t, secondKSK, secondPriv, keys))
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), dsWorkPolicy(8, 1))
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+	if ok || !dnssec.IsWorkError(err) {
+		t.Fatalf("verifyDNSSEC over the RRset signature limit = (%v, %v), want a work error", ok, err)
+	}
+	if got := ledger.Snapshot().SignatureChecks; got != 1 {
+		t.Fatalf("signature checks = %d, want 1", got)
+	}
+}
+
+// Two KSKs may share a tag (RFC 4034 Appendix B.1). Each is matched to
+// the DS on its own and its signature tried at once, so when the first
+// proves the RRset the second is never digested. The keys are drawn
+// until the first key tried (the lower public key) also has the first
+// DS and the first signature, the order in which one digest suffices.
+func TestVerifyDNSSECSameTagKSKsStopAtFirstProof(t *testing.T) {
+	zone := "example.test."
+	var (
+		a, b       *dns.DNSKEY
+		sigA, sigB *dns.RRSIG
+		dsA, dsB   *dns.DS
+		byTag      = make(map[uint16]*dns.DNSKEY)
+		privs      = make(map[*dns.DNSKEY]crypto.PrivateKey)
+		keys       []dns.RR
+		keygens    = 0
+	)
+	for a == nil {
+		if keygens++; keygens > 50000 {
+			t.Fatal("no two keys shared a tag in the wanted order")
+		}
+		k, priv := makeZoneKeyRes(t, zone)
+		privs[k] = priv
+		other, found := byTag[k.KeyTag()]
+		byTag[k.KeyTag()] = k
+		if !found {
+			continue
+		}
+		first, second := other, k
+		if first.PublicKey > second.PublicKey {
+			first, second = second, first
+		}
+		dsFirst, dsSecond := first.ToDS(dns.SHA256), second.ToDS(dns.SHA256)
+		if dsFirst.Digest > dsSecond.Digest {
+			continue
+		}
+		keys = []dns.RR{first, second}
+		// ECDSA signatures are randomized: sign again until the first
+		// key's sorts first.
+		for range 64 {
+			sigA, sigB = signRRSetRes(t, first, privs[first], keys), signRRSetRes(t, second, privs[second], keys)
+			if sigA.Signature < sigB.Signature {
+				a, b, dsA, dsB = first, second, dsFirst, dsSecond
+				break
+			}
+		}
+	}
+	parentDS := []dns.RR{dsA, dsB}
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), a, b), sigA, sigB)
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), dsWorkPolicy(1, 8))
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+	if !ok || err != nil {
+		t.Fatalf("verifyDNSSEC with one DS digest = (%v, %v), want secure", ok, err)
+	}
+	if got := ledger.Snapshot().DSDigests; got != 1 {
+		t.Fatalf("DS digests = %d, want 1", got)
 	}
 }
 

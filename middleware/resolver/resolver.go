@@ -3847,72 +3847,44 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 
 // verifyKeySetsByDS authenticates each DNSKEY RRset in sets with a key
 // the parent DS points at (RFC 4035 §5.2). Only a key that signs one of
-// them is matched against the DS: in a rollover the parent lists a KSK
-// that signs nothing yet. The signing keys are taken one tag at a time,
-// each matched and then tried on the sets still unproven, so a set
-// signed by both the old and the new KSK costs one digest and one
-// signature check, as with a single KSK. It is (false, nil) when every
-// DS digest is unsupported, which RFC 6840 §5.2 treats as no DNSSEC,
-// and otherwise the last failure when a set stays unproven.
-func (r *Resolver) verifyKeySetsByDS(ctx context.Context, signer, signed string, keys map[uint16][]*dns.DNSKEY, sets []*dns.Msg, parentdsRR []dns.RR) (ok bool, err error) {
-	candidates := make([]map[uint16][]*dns.DNSKEY, 0, 1)
-	for _, tag := range signingTags(keys, sets) {
-		candidates = append(candidates, map[uint16][]*dns.DNSKEY{tag: keys[tag]})
+// them is matched against the DS, and only when its signature is the
+// next to be tried, after the checks of the signature alone: in a
+// rollover the parent lists a KSK that signs nothing yet, or whose
+// signature has expired. Each key is matched on its own, so a set signed
+// by both the old and the new KSK, or by two keys sharing a tag, costs
+// one digest and one signature check when the first proves it, and the
+// set's signature checks are counted across all its keys. It is
+// (false, nil) when every DS digest is unsupported, which RFC 6840 §5.2
+// treats as no DNSSEC.
+func (r *Resolver) verifyKeySetsByDS(ctx context.Context, signer, signed string, keys map[uint16][]*dns.DNSKEY, sets []*dns.Msg, parentdsRR []dns.RR) (bool, error) {
+	if !slices.ContainsFunc(parentdsRR, func(rr dns.RR) bool {
+		ds, isDS := rr.(*dns.DS)
+		return isDS && dnssec.IsSupportedDS(ds)
+	}) {
+		zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "unsupported only", true)
+		return false, nil
 	}
-	if len(candidates) == 0 {
-		// No key here signs them: the DS match still tells a DS set of
-		// unsupported digests (insecure) from one naming a key this
-		// RRset lacks (bogus).
-		candidates = append(candidates, nil)
+	matched := make(map[*dns.DNSKEY]error)
+	trust := func(k *dns.DNSKEY) error {
+		if err, seen := matched[k]; seen {
+			return err
+		}
+		_, _, err := dnssec.MatchDSWithWork(map[uint16][]*dns.DNSKEY{dnssec.KeyTag(k): {k}}, parentdsRR, r.dnssecWork(ctx))
+		if !dnssec.IsWorkError(err) {
+			matched[k] = err
+		}
+		return err
 	}
-	pending := sets
-	var failErr error
-	for _, candidate := range candidates {
-		dsKeys, unsupportedOnly, dsErr := dnssec.MatchDSWithWork(candidate, parentdsRR, r.dnssecWork(ctx))
-		if dsErr != nil {
-			zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "error", dsErr.Error(), "unsupported only", unsupportedOnly)
-			if unsupportedOnly {
-				return false, nil
-			}
-			if dnssec.IsWorkError(dsErr) {
-				return false, dsErr
-			}
-			failErr = dsErr
-			continue
-		}
-		var unproven []*dns.Msg
-		for _, set := range pending {
-			ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, set, r.dnssecWork(ctx))
-			if err != nil && dnssec.IsWorkError(err) {
-				return false, err
-			}
-			if !ok || err != nil {
-				failErr = err
-				unproven = append(unproven, set)
-			}
-		}
-		if pending = unproven; len(pending) == 0 {
-			return true, nil
-		}
-	}
-	return false, failErr
-}
-
-// signingTags lists, in order, the tags of the keys an RRSIG in sets
-// names.
-func signingTags(keys map[uint16][]*dns.DNSKEY, sets []*dns.Msg) []uint16 {
-	var tags []uint16
 	for _, set := range sets {
-		for _, rr := range set.Answer {
-			if sig, ok := rr.(*dns.RRSIG); ok {
-				if _, found := keys[sig.KeyTag]; found && !slices.Contains(tags, sig.KeyTag) {
-					tags = append(tags, sig.KeyTag)
-				}
+		ok, err := dnssec.VerifyRRSIGTrustedWithWork(signer, keys, set, r.dnssecWork(ctx), trust)
+		if err != nil || !ok {
+			if err != nil {
+				zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "error", err.Error())
 			}
+			return false, err
 		}
 	}
-	slices.Sort(tags)
-	return tags
+	return true, nil
 }
 
 // splitDNSKEYRRset splits msg into the signer's DNSKEY RRset in its
