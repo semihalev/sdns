@@ -136,7 +136,7 @@ func Test_verifyNSEC(t *testing.T) {
 
 func Test_getDnameTarget(t *testing.T) {
 	msg := &dns.Msg{}
-	msg.Question = []dns.Question{{Name: "sub.example.com.", Qtype: dns.TypeA}}
+	msg.Question = []dns.Question{{Name: "sub.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
 
 	// No DNAME record
 	target := dnsutil.DnameTarget(msg)
@@ -162,7 +162,7 @@ func Test_getDnameTarget(t *testing.T) {
 	}
 
 	// Test with subdomain
-	msg.Question = []dns.Question{{Name: "deep.sub.example.com.", Qtype: dns.TypeA}}
+	msg.Question = []dns.Question{{Name: "deep.sub.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
 	dname2 := &dns.DNAME{
 		Hdr: dns.RR_Header{
 			Name:   "sub.example.com.",
@@ -182,7 +182,7 @@ func Test_getDnameTarget(t *testing.T) {
 	// not a descendant. dns.CompareDomainName reports the shared
 	// trailing labels regardless of ancestry, so without the explicit
 	// ancestor check the helper would rewrite unrelated names.
-	msg.Question = []dns.Question{{Name: "other.example.com.", Qtype: dns.TypeA}}
+	msg.Question = []dns.Question{{Name: "other.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
 	msg.Answer = []dns.RR{dname2} // DNAME owner is sub.example.com.
 	target = dnsutil.DnameTarget(msg)
 	if len(target) != 0 {
