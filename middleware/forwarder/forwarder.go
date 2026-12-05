@@ -319,7 +319,14 @@ func (f *Forwarder) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 			}
 		}
 
+		// The client chose req.Id, so sending it upstream would hand an
+		// off-path spoofer the 16 bits of entropy the ID is there to give
+		// (RFC 5452 §9.2). Each upstream query gets its own random ID; the
+		// client's goes back on whatever is written to it.
+		clientID := req.Id
+		req.Id = dns.Id()
 		resp, _, err := client.Exchange(ctx, req, server.Addr)
+		req.Id = clientID
 		if err != nil {
 			if errors.Is(err, middleware.ErrResolutionAttemptLimit) {
 				// The request-local guard says nothing about this upstream's
