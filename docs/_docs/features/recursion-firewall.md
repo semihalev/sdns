@@ -22,7 +22,10 @@ mode = "shadow"
 ## Modes
 
 `off` disables accounting. `shadow` records what would have been over budget and
-changes no reply. `enforce` terminates over-budget recursion with SERVFAIL,
+changes no reply, with one exception: once a request has made more than four
+times `max_internal_queries` internal queries, its CNAME chase, glue-less NS
+address and DNAME target lookups are refused, so a hostile zone cannot chain
+them without end. `enforce` terminates over-budget recursion with SERVFAIL,
 carrying EDE 0 with the text "Recursion work budget exceeded", or, when the
 budget crossed was a DNSSEC one, EDE 5 (DNSSEC Indeterminate) with "DNSSEC
 validation work budget exceeded". Fallback servers are not tried for such a
