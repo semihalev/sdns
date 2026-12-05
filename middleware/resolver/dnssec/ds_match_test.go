@@ -43,3 +43,25 @@ func TestMatchDSWithWorkReturnsOnlyDSKeys(t *testing.T) {
 		t.Fatalf("digests = %d, want 2: one per distinct key", work.digests)
 	}
 }
+
+// VerifyDSWithWork only asks whether some DS matches, so it stops at the
+// first match: two trusted keys cost one digest, not two.
+func TestVerifyDSWithWorkStopsAtFirstMatch(t *testing.T) {
+	zone := "example.test."
+	k1, _ := makeZoneKey(t, zone)
+	k2, _ := makeZoneKey(t, zone)
+
+	keyMap := make(map[uint16][]*dns.DNSKEY)
+	for _, k := range []*dns.DNSKEY{k1, k2} {
+		keyMap[k.KeyTag()] = append(keyMap[k.KeyTag()], k)
+	}
+	parentDS := []dns.RR{k1.ToDS(dns.SHA256), k2.ToDS(dns.SHA256)}
+
+	work := &countingVerifyWork{}
+	if unsupportedOnly, err := VerifyDSWithWork(keyMap, parentDS, work); err != nil || unsupportedOnly {
+		t.Fatalf("VerifyDSWithWork = (%v, %v), want a match", unsupportedOnly, err)
+	}
+	if work.digests != 1 {
+		t.Fatalf("digests = %d, want 1", work.digests)
+	}
+}

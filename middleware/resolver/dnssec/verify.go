@@ -83,7 +83,7 @@ func IsSupportedDS(ds *dns.DS) bool {
 // not guarantee key-tag uniqueness: a colliding tag could otherwise
 // mask the KSK that actually authenticates the DS.
 func VerifyDS(keyMap map[uint16][]*dns.DNSKEY, parentDSSet []dns.RR) (bool, error) {
-	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, nil)
+	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, nil, false)
 	return unsupportedOnly, err
 }
 
@@ -95,7 +95,7 @@ func VerifyDSWithWork(
 	parentDSSet []dns.RR,
 	work DSDigestWork,
 ) (bool, error) {
-	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, work)
+	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, work, false)
 	return unsupportedOnly, err
 }
 
@@ -108,21 +108,23 @@ func MatchDSWithWork(
 	parentDSSet []dns.RR,
 	work DSDigestWork,
 ) (map[uint16][]*dns.DNSKEY, bool, error) {
-	return verifyDSWithWork(keyMap, parentDSSet, work)
+	return verifyDSWithWork(keyMap, parentDSSet, work, true)
 }
 
+// verifyDSWithWork stops at the first matched key unless all is set.
 func verifyDSWithWork(
 	keyMap map[uint16][]*dns.DNSKEY,
 	parentDSSet []dns.RR,
 	work DSDigestWork,
+	all bool,
 ) (map[uint16][]*dns.DNSKEY, bool, error) {
 	dsRecords := uniqueSortedDSRecords(parentDSSet)
 	total := len(dsRecords)
 	supported := 0
 	var lastErr error
-	// Every DS is tried, not only up to the first match: each one may
-	// point at a different key, and any of them may be the one that
-	// signs the DNSKEY RRset. A key already matched is not digested
+	// With all, every DS is tried, not only up to the first match: each
+	// one may point at a different key, and any of them may be the one
+	// that signs the DNSKEY RRset. A key already matched is not digested
 	// again for another DS (the SHA-1 and SHA-256 DS of one key).
 	matched := make(map[uint16][]*dns.DNSKEY)
 	for _, parentDS := range dsRecords {
@@ -177,6 +179,9 @@ func verifyDSWithWork(
 			candidateUsed++
 			if ok {
 				matched[parentDS.KeyTag] = append(matched[parentDS.KeyTag], ksk)
+				if !all {
+					return matched, false, nil
+				}
 				break
 			}
 			lastErr = ErrMismatchingDS

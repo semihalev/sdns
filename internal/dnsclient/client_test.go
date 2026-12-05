@@ -221,9 +221,9 @@ func TestClientExchange_QuestionMismatch(t *testing.T) {
 	}
 }
 
-// The bare FORMERR (*Conn).Exchange accepts is for the resolver's retry
-// without EDNS. A Client caller has no such retry, so it must not get a
-// reply with no question back as an answer.
+// A bare FORMERR is taken only by the resolver, which retries without
+// EDNS. A Client caller has no such retry, so it must not get a reply
+// with no question back as an answer.
 func TestClientExchange_BareFormErrIsMismatch(t *testing.T) {
 	addr, stop := startServer(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)

@@ -89,9 +89,9 @@ func TestExchange_UDP_MismatchThenDeadlineIsErrQuestion(t *testing.T) {
 }
 
 // A responder that cannot parse an EDNS query answers FORMERR with an
-// empty question section (RFC 6891 §7). That reply carries nothing to
-// cache, so it passes the question guard; one that carries records does
-// not.
+// empty question section (RFC 6891 §7). For a caller that retries
+// without EDNS that reply passes the question guard, as it carries
+// nothing to cache; one that carries records does not.
 func TestExchange_BareFormErr(t *testing.T) {
 	req := skipReq()
 
@@ -100,7 +100,7 @@ func TestExchange_BareFormErr(t *testing.T) {
 	bare.Response = true
 	bare.Rcode = dns.RcodeFormatError
 
-	co := &Conn{Conn: &fakeSeqPacketConn{datagrams: [][]byte{packed(t, bare)}}}
+	co := &Conn{Conn: &fakeSeqPacketConn{datagrams: [][]byte{packed(t, bare)}}, AcceptBareFormErr: true}
 	resp, _, err := co.Exchange(req)
 	if err != nil {
 		t.Fatalf("bare FORMERR rejected: %v", err)
@@ -127,9 +127,45 @@ func TestExchange_BareFormErr(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m := bare.Copy()
 			mod(m)
-			co := &Conn{Conn: &fakeSeqPacketConn{datagrams: [][]byte{packed(t, m)}}}
+			co := &Conn{Conn: &fakeSeqPacketConn{datagrams: [][]byte{packed(t, m)}}, AcceptBareFormErr: true}
 			if _, _, err := co.Exchange(req); !errors.Is(err, ErrQuestion) {
 				t.Fatalf("err = %v, want ErrQuestion", err)
+			}
+		})
+	}
+}
+
+// Where a bare FORMERR is not the EDNS refusal a caller retries, the
+// caller does not take it, or the query has no OPT, it is skipped in
+// the UDP read loop like any other mismatch, and the genuine answer
+// behind it is still read.
+func TestExchange_BareFormErrSkippedUnlessRetried(t *testing.T) {
+	noEDNS := skipReq()
+	noEDNS.Extra = nil
+
+	for name, tc := range map[string]struct {
+		req    *dns.Msg
+		accept bool
+	}{
+		"caller without retry": {skipReq(), false},
+		"query without OPT":    {noEDNS, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bare := new(dns.Msg)
+			bare.Id = tc.req.Id
+			bare.Response = true
+			bare.Rcode = dns.RcodeFormatError
+
+			co := &Conn{
+				Conn:              &fakeSeqPacketConn{datagrams: [][]byte{packed(t, bare), skipAnswer(t, tc.req)}},
+				AcceptBareFormErr: tc.accept,
+			}
+			resp, _, err := co.Exchange(tc.req)
+			if err != nil {
+				t.Fatalf("the bare FORMERR ended the exchange: %v", err)
+			}
+			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+				t.Fatalf("expected the genuine answer, got %v", resp)
 			}
 		})
 	}

@@ -28,9 +28,13 @@ var ErrQuestion = errors.New("dns: response question did not match request")
 // (either a connected UDP socket or a TCP/TLS stream) and tracks the
 // negotiated UDP receive size.
 type Conn struct {
-	net.Conn               // underlying connection
-	UDPSize         uint16 // minimum receive buffer for UDP messages
-	cancelInterrupt cancelInterruptState
+	net.Conn        // underlying connection
+	UDPSize  uint16 // minimum receive buffer for UDP messages
+	// AcceptBareFormErr takes a FORMERR with no question as the reply to
+	// a query with an OPT record, for a caller that retries such a query
+	// without EDNS (RFC 6891 §7). Off, it is a mismatch like any other.
+	AcceptBareFormErr bool
+	cancelInterrupt   cancelInterruptState
 }
 
 // ExchangeContext performs Exchange with a cancellation interrupt bound to
@@ -79,7 +83,7 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 				if r.Id != m.Id || !r.Response || r.Opcode != m.Opcode {
 					continue
 				}
-				if !answersQuestion(m, r) {
+				if !co.answersQuestion(m, r) {
 					mismatched = r
 					continue
 				}
@@ -103,7 +107,7 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 		if err == nil && r.Id != m.Id {
 			err = dns.ErrId
 		}
-		if err == nil && !answersQuestion(m, r) {
+		if err == nil && !co.answersQuestion(m, r) {
 			err = ErrQuestion
 		}
 	}
@@ -114,16 +118,18 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 }
 
 // answersQuestion reports whether r may be taken as the reply to req.
-// Besides a matching question it accepts a bare FORMERR: a responder
-// that cannot parse the query (no EDNS support, or a middlebox in front
-// of it) has no question to echo (RFC 6891 §7). It carries no records,
-// so it cannot plant a cache entry (#469), and the resolver needs it to
-// retry without EDNS.
-func answersQuestion(req, r *dns.Msg) bool {
+// With AcceptBareFormErr it also accepts a bare FORMERR to a query with
+// an OPT record: a responder that cannot parse EDNS (or a middlebox in
+// front of it) has no question to echo (RFC 6891 §7). It carries no
+// records, so it cannot plant a cache entry (#469). To a query without
+// an OPT it is not the EDNS refusal, and no caller retries it, so it
+// is skipped like any other mismatch.
+func (co *Conn) answersQuestion(req, r *dns.Msg) bool {
 	if len(req.Question) == 0 || QuestionMatches(req.Question[0], r.Question) {
 		return true
 	}
-	return r.Rcode == dns.RcodeFormatError && len(r.Question) == 0 &&
+	return co.AcceptBareFormErr && req.IsEdns0() != nil &&
+		r.Rcode == dns.RcodeFormatError && len(r.Question) == 0 &&
 		len(r.Answer) == 0 && len(r.Ns) == 0 && len(r.Extra) == 0
 }
 

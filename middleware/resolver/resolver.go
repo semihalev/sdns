@@ -2400,6 +2400,8 @@ func (r *Resolver) exchange(ctx context.Context, rs *resolveState, interrupts *I
 	}
 
 	co := AcquireConn()
+	// A bare FORMERR to a query with EDNS is retried without it below.
+	co.AcceptBareFormErr = true
 
 	// Dial target. In production resolveTarget is nil, so dialAddr == the
 	// server's own address and the UDP fast path below is unchanged. A test
@@ -3725,7 +3727,10 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 
 	q := resp.Question[0]
 
-	if q.Qtype != dns.TypeDNSKEY || q.Name != signer {
+	// Names compare without case: a mixed-case question for the signer's
+	// keys is still the signer's DNSKEY response, and must be the RRset
+	// the DS check below authenticates.
+	if q.Qtype != dns.TypeDNSKEY || !strings.EqualFold(q.Name, signer) {
 		msg, err = r.subQuery(ctx, keyReq)
 		if err != nil {
 			return
@@ -3794,11 +3799,22 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	// DS points at (RFC 4035 §5.2); every key in it is trusted once that
 	// RRset is. msg may come from the shared cache, which also holds
 	// replies no one validated, so its RRset is checked here each time.
-	if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, dnskeyRRset(msg, signer), r.dnssecWork(ctx)); err != nil || !ok {
+	keySet, _ := splitDNSKEYRRset(msg, signer)
+	if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, keySet, r.dnssecWork(ctx)); err != nil || !ok {
 		return
 	}
 
-	if ok, err = dnssec.VerifyRRSIGWithWork(signer, keys, resp, r.dnssecWork(ctx)); err != nil {
+	// A signer DNSKEY RRset resp carries is held to the same rule, and
+	// when resp is msg it was just verified: the rest of resp is what
+	// the full key set checks, each signature once.
+	respKeySet, rest := splitDNSKEYRRset(resp, signer)
+	if resp != msg && len(respKeySet.Answer) > 0 {
+		if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, respKeySet, r.dnssecWork(ctx)); err != nil || !ok {
+			return
+		}
+	}
+
+	if ok, err = dnssec.VerifyRRSIGWithWork(signer, keys, rest, r.dnssecWork(ctx)); err != nil {
 		return
 	}
 
@@ -3815,24 +3831,28 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	return true, nil
 }
 
-// dnskeyRRset is the signer's DNSKEY RRset in msg's answer with the
-// RRSIGs that cover it, and nothing else.
-func dnskeyRRset(msg *dns.Msg, signer string) *dns.Msg {
-	set := new(dns.Msg)
+// splitDNSKEYRRset splits msg into the signer's DNSKEY RRset in its
+// answer with the RRSIGs that cover it, and the rest of its answer and
+// authority.
+func splitDNSKEYRRset(msg *dns.Msg, signer string) (set, rest *dns.Msg) {
+	set, rest = new(dns.Msg), new(dns.Msg)
+	rest.Ns = msg.Ns
 	for _, rr := range msg.Answer {
-		if !strings.EqualFold(rr.Header().Name, signer) {
-			continue
-		}
-		switch rr := rr.(type) {
-		case *dns.DNSKEY:
-			set.Answer = append(set.Answer, rr)
-		case *dns.RRSIG:
-			if rr.TypeCovered == dns.TypeDNSKEY {
+		if strings.EqualFold(rr.Header().Name, signer) {
+			switch rr := rr.(type) {
+			case *dns.DNSKEY:
 				set.Answer = append(set.Answer, rr)
+				continue
+			case *dns.RRSIG:
+				if rr.TypeCovered == dns.TypeDNSKEY {
+					set.Answer = append(set.Answer, rr)
+					continue
+				}
 			}
 		}
+		rest.Answer = append(rest.Answer, rr)
 	}
-	return set
+	return set, rest
 }
 
 func (r *Resolver) clearAdditional(req, resp *dns.Msg, extra ...bool) *dns.Msg {

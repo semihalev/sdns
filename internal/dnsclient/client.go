@@ -93,13 +93,6 @@ func (c *Client) Exchange(ctx context.Context, req *dns.Msg, addr string) (*dns.
 	if err != nil && !toleratedQuestionMismatch {
 		return nil, rtt, err
 	}
-	// (*Conn).Exchange lets a bare FORMERR through for the resolver's
-	// retry without EDNS. Client callers have no such retry and would
-	// pass a reply with no question on to their own client, so here it
-	// is a mismatch like any other.
-	if err == nil && !c.SkipQuestionCheck && len(req.Question) > 0 && !QuestionMatches(req.Question[0], resp.Question) {
-		return nil, rtt, ErrQuestion
-	}
 
 	if resp != nil && resp.Truncated && proto == "udp" {
 		tcp := *c

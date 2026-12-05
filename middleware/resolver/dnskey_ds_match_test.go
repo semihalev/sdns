@@ -161,3 +161,64 @@ func TestHermeticDNSSECDNSKEYSignedByKeyWithoutDS(t *testing.T) {
 		})
 	}
 }
+
+// A question for the signer's keys in another case is still the signer's
+// DNSKEY response. Its own RRset, here signed by a rogue key, is what the
+// DS check must judge, not the one a lookup for the keys finds, here a
+// cached RRset that the real key signs and that lists the rogue key.
+func TestVerifyDNSSECMixedCaseDNSKEYQuestion(t *testing.T) {
+	zone := "example.test."
+	ksk, kskPriv := makeZoneKeyRes(t, zone)
+	rogue, roguePriv := makeZoneKeyRes(t, zone)
+	parentDS := []dns.RR{ksk.ToDS(dns.SHA256)}
+	keys := []dns.RR{ksk, rogue}
+
+	cached := new(dns.Msg)
+	cached.SetQuestion(zone, dns.TypeDNSKEY)
+	cached.Response = true
+	cached.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, ksk, kskPriv, keys))
+
+	resp := new(dns.Msg)
+	resp.SetQuestion("Example.TEST.", dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, rogue, roguePriv, keys))
+
+	r := &Resolver{}
+	var store middleware.Store = &cannedDNSSECStore{byQtype: map[uint16]*dns.Msg{dns.TypeDNSKEY: cached}}
+	r.store.Store(&store)
+
+	if ok, err := r.verifyDNSSEC(context.Background(), zone, zone, resp, parentDS); ok {
+		t.Fatalf("mixed-case DNSKEY response signed by a key without a DS: verifyDNSSEC = (%v, %v), want bogus", ok, err)
+	}
+}
+
+// A DNSKEY response with one signature costs one signature check: the
+// RRset the DS check verified is not verified again with the full key
+// set.
+func TestVerifyDNSSECDNSKEYResponseOneSignatureCheck(t *testing.T) {
+	zone := "example.test."
+	ksk, kskPriv := makeZoneKeyRes(t, zone)
+	parentDS := []dns.RR{ksk.ToDS(dns.SHA256)}
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = []dns.RR{ksk, signRRSetRes(t, ksk, kskPriv, []dns.RR{ksk})}
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), middleware.RecursionWorkPolicy{
+		Mode:                    middleware.RecursionWorkEnforce,
+		MaxDNSKEYCandidates:     4,
+		MaxRRsetSignatureChecks: 8,
+		MaxSignatureChecks:      1,
+		MaxDSDigests:            8,
+		MaxNSEC3Hashes:          8,
+		MaxConcurrentCrypto:     1,
+	})
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+	if !ok || err != nil {
+		t.Fatalf("verifyDNSSEC with one signature check = (%v, %v), want secure", ok, err)
+	}
+	if got := ledger.Snapshot().SignatureChecks; got != 1 {
+		t.Fatalf("signature checks = %d, want 1", got)
+	}
+}
