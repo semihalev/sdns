@@ -54,6 +54,12 @@ one to enable if you want ordinary devices to use your resolver privately.
 point. It is indistinguishable from ordinary web traffic on the wire. A web
 page on any origin may query it: every reply allows any origin, and the
 preflight a page sends before a POST is answered with GET and POST allowed.
+A GET `dns=` parameter that would decode past 65535 bytes gets 413. Over
+HTTP/3, connections are counted from their first packet up to
+`dns_ingress_plan{bound="doh3_conns"}`, and past half of it a client without
+an address token is sent a QUIC Retry first. Requests served at once are
+capped at `dns_ingress_plan{bound="doh3_jobs"}`; one over the cap gets 503
+before its body is read. Each connection may hold 16 request streams open.
 
 **DoQ** is the newest and least widely supported. It avoids the head-of-line
 blocking DoT inherits from TCP. sdns follows RFC 9250 as written: it offers

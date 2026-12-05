@@ -29,9 +29,10 @@ type doh3Listener struct {
 	maxConns int64
 	conns    atomic.Int64
 	jobs     chan struct{}
-	// readTimeout bounds reading a request once it holds a slot, and
-	// writeTimeout serving it whole, the resolution included.
-	readTimeout, writeTimeout time.Duration
+	// headerTimeout bounds reading a request's headers, before it holds
+	// a slot. readTimeout bounds reading a request once it holds a slot,
+	// and writeTimeout serving it whole, the resolution included.
+	headerTimeout, readTimeout, writeTimeout time.Duration
 
 	mu      sync.Mutex
 	srv     *http3.Server
@@ -46,8 +47,9 @@ func newDOH3Listener(addrs []string, h http.Handler, certs certProvider, plan re
 		addrs: addrs, certs: certs,
 		maxConns: int64(max(plan.doh3Conns, 1)), jobs: make(chan struct{}, max(plan.doh3Jobs, 1)),
 		// A body fits the stream's receive window, so a client sends it
-		// in one flight; the write bound is DoH over TCP's WriteTimeout.
-		readTimeout: 5 * time.Second, writeTimeout: 30 * time.Second,
+		// in one flight; the header and write bounds are DoH over TCP's
+		// ReadHeaderTimeout and WriteTimeout.
+		headerTimeout: 5 * time.Second, readTimeout: 5 * time.Second, writeTimeout: 30 * time.Second,
 	}
 	d.handler = d.limit(h)
 	return d
@@ -171,6 +173,9 @@ func (d *doh3Listener) Bind(ctx context.Context) error {
 		// The same 16 KiB as DoH over TCP: the default 1 MiB lets a GET
 		// carry a query string far past any DNS message.
 		MaxHeaderBytes: 16 << 10,
+		// A stream whose headers stall is reset instead of being held
+		// for as long as the connection stays alive.
+		ReadHeaderTimeout: d.headerTimeout,
 	}
 	return nil
 }

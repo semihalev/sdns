@@ -148,7 +148,12 @@ so a shadow soak and the enforcing run afterwards are directly comparable.
 the process actually decided about worker count, in-flight cap and connection
 cap, given the machine's memory, CPUs and file-descriptor limit. If a container
 is performing worse than the host it replaced, compare this gauge before
-anything else.
+anything else. With DoH on, `doh3_conns` and `doh3_jobs` are the HTTP/3
+listener's connections and requests served at once.
+
+`dns_doh_http_errors_total` is labelled by status: `400`, `405`, `413`, `415`,
+`500`, and `503`, an HTTP/3 request refused because every request slot was
+busy.
 
 Overflow is a capacity signal, not a bug. It means queries arrived faster than
 the fixed pool accepted them and were served on their own goroutines.
