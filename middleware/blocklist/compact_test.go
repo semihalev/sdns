@@ -486,6 +486,7 @@ func TestCompactOwnerScanCancelsBeforeFiltering(t *testing.T) {
 }
 
 func TestCompactFoldAdmissionKeepsPendingEdits(t *testing.T) {
+	cfg := compactConfig(t)
 	logs, err := os.CreateTemp(t.TempDir(), "fold-log-")
 	if err != nil {
 		t.Fatal(err)
@@ -501,7 +502,7 @@ func TestCompactFoldAdmissionKeepsPendingEdits(t *testing.T) {
 	})
 
 	synctest.Test(t, func(t *testing.T) {
-		b := compactFixture(t, compactConfig(t))
+		b := compactFixture(t, cfg)
 		c := b.compact
 		if !b.Set("manual.test") {
 			t.Fatal("edit was not acknowledged")
@@ -1505,8 +1506,8 @@ func TestCompactFoldWakeDoesNotDelayFeedCheckpoint(t *testing.T) {
 }
 
 func TestCompactCheckpointRetriesAfterFlashHeadroomReturns(t *testing.T) {
+	cfg := compactConfig(t)
 	synctest.Test(t, func(t *testing.T) {
-		cfg := compactConfig(t)
 		writeCompactLocal(t, cfg.BlockListDir, "original.test\n")
 		b := compactFixture(t, cfg)
 		c := b.compact
