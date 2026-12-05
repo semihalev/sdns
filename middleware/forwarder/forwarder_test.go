@@ -225,7 +225,9 @@ func Test_Forwarder_RejectsMismatchedQuestion(t *testing.T) {
 	addr, stop := startMismatchedQuestionServer(t)
 	defer stop()
 
-	f := &Forwarder{servers: []*server{{Addr: addr, Proto: "udp"}}}
+	// A wrong-question reply no longer ends the UDP read, the deadline
+	// does, so the test needs one.
+	f := &Forwarder{servers: []*server{{Addr: addr, Proto: "udp"}}, dialTimeout: 200 * time.Millisecond}
 
 	ch := middleware.NewChain([]middleware.Handler{f})
 	mw := mock.NewWriter("udp", "127.0.0.1:0")
@@ -249,7 +251,7 @@ func TestForwarderResolutionAttemptGuardBoundsDuplicateEndpoints(t *testing.T) {
 	defer stop()
 
 	duplicate := &server{Addr: addr, Proto: "udp"}
-	f := &Forwarder{servers: []*server{duplicate, duplicate, duplicate, duplicate, duplicate}}
+	f := &Forwarder{servers: []*server{duplicate, duplicate, duplicate, duplicate, duplicate}, dialTimeout: 200 * time.Millisecond}
 	ch := middleware.NewChain([]middleware.Handler{f})
 	mw := mock.NewWriter("udp", "127.0.0.1:0")
 	req := new(dns.Msg)

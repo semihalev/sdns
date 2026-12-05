@@ -62,7 +62,7 @@ func (c *Client) Exchange(ctx context.Context, req *dns.Msg, addr string) (*dns.
 		if err != nil {
 			return nil, rtt, err
 		}
-		if !c.SkipQuestionCheck && len(req.Question) > 0 && !QuestionMatches(req.Question[0], resp.Question) {
+		if !c.SkipQuestionCheck && !answersQuestion(req, resp) {
 			return resp, rtt, ErrQuestion
 		}
 		return resp, rtt, nil
