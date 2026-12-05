@@ -3791,15 +3791,14 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	}
 
 	// The DNSKEY RRset itself is authenticated only by a key the parent
-	// DS points at (RFC 4035 §5.2); any other key in it is trusted once
-	// that RRset is. Answers below take the keys msg came with: that
-	// DNSKEY response was validated through this same branch.
-	signingKeys := keys
-	if msg == resp {
-		signingKeys = dsKeys
+	// DS points at (RFC 4035 §5.2); every key in it is trusted once that
+	// RRset is. msg may come from the shared cache, which also holds
+	// replies no one validated, so its RRset is checked here each time.
+	if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, dnskeyRRset(msg, signer), r.dnssecWork(ctx)); err != nil || !ok {
+		return
 	}
 
-	if ok, err = dnssec.VerifyRRSIGWithWork(signer, signingKeys, resp, r.dnssecWork(ctx)); err != nil {
+	if ok, err = dnssec.VerifyRRSIGWithWork(signer, keys, resp, r.dnssecWork(ctx)); err != nil {
 		return
 	}
 
@@ -3814,6 +3813,26 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	}
 
 	return true, nil
+}
+
+// dnskeyRRset is the signer's DNSKEY RRset in msg's answer with the
+// RRSIGs that cover it, and nothing else.
+func dnskeyRRset(msg *dns.Msg, signer string) *dns.Msg {
+	set := new(dns.Msg)
+	for _, rr := range msg.Answer {
+		if !strings.EqualFold(rr.Header().Name, signer) {
+			continue
+		}
+		switch rr := rr.(type) {
+		case *dns.DNSKEY:
+			set.Answer = append(set.Answer, rr)
+		case *dns.RRSIG:
+			if rr.TypeCovered == dns.TypeDNSKEY {
+				set.Answer = append(set.Answer, rr)
+			}
+		}
+	}
+	return set
 }
 
 func (r *Resolver) clearAdditional(req, resp *dns.Msg, extra ...bool) *dns.Msg {

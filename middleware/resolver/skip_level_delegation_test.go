@@ -78,7 +78,7 @@ func Test_ValidateDelegation_SkipLevelInsecureCut(t *testing.T) {
 	parentKeyResp := new(dns.Msg)
 	parentKeyResp.SetQuestion(parent, dns.TypeDNSKEY)
 	parentKeyResp.Response = true
-	parentKeyResp.Answer = []dns.RR{key}
+	parentKeyResp.Answer = []dns.RR{key, signRRSetRes(t, key, priv, []dns.RR{key})}
 
 	r := &Resolver{}
 	var store middleware.Store = &cannedByQnameAndType{byKey: map[string]*dns.Msg{
@@ -131,7 +131,7 @@ func Test_ValidateDelegation_SkipLevelBothSigned(t *testing.T) {
 	parentKeyResp := new(dns.Msg)
 	parentKeyResp.SetQuestion(parent, dns.TypeDNSKEY)
 	parentKeyResp.Response = true
-	parentKeyResp.Answer = []dns.RR{parentKey}
+	parentKeyResp.Answer = []dns.RR{parentKey, signRRSetRes(t, parentKey, parentPriv, []dns.RR{parentKey})}
 
 	subDSResp := new(dns.Msg)
 	subDSResp.SetQuestion(sub, dns.TypeDS)
@@ -142,7 +142,7 @@ func Test_ValidateDelegation_SkipLevelBothSigned(t *testing.T) {
 	subKeyResp := new(dns.Msg)
 	subKeyResp.SetQuestion(sub, dns.TypeDNSKEY)
 	subKeyResp.Response = true
-	subKeyResp.Answer = []dns.RR{subKey}
+	subKeyResp.Answer = []dns.RR{subKey, signRRSetRes(t, subKey, subPriv, []dns.RR{subKey})}
 
 	targetDSResp := new(dns.Msg)
 	targetDSResp.SetQuestion(target, dns.TypeDS)
@@ -187,7 +187,7 @@ func Test_ValidateDelegation_SkipLevelBothSigned(t *testing.T) {
 // intermediate delegation without valid NSEC/NSEC3 proof fails closed.
 func Test_ValidateDelegation_SkipLevelForgedDenialFailsClosed(t *testing.T) {
 	parent := "parent.test."
-	key, _ := makeZoneKeyRes(t, parent)
+	key, priv := makeZoneKeyRes(t, parent)
 	parentDS := []dns.RR{key.ToDS(dns.SHA256)}
 
 	sub := "sub." + parent
@@ -196,7 +196,7 @@ func Test_ValidateDelegation_SkipLevelForgedDenialFailsClosed(t *testing.T) {
 	parentKeyResp := new(dns.Msg)
 	parentKeyResp.SetQuestion(parent, dns.TypeDNSKEY)
 	parentKeyResp.Response = true
-	parentKeyResp.Answer = []dns.RR{key}
+	parentKeyResp.Answer = []dns.RR{key, signRRSetRes(t, key, priv, []dns.RR{key})}
 
 	// Stripped DS response: NODATA with NO NSEC/NSEC3 records
 	subDSResp := new(dns.Msg)
@@ -243,7 +243,7 @@ func Test_ValidateDelegation_SkipLevelNonDelegationFailsClosed(t *testing.T) {
 	parentKeyResp := new(dns.Msg)
 	parentKeyResp.SetQuestion(parent, dns.TypeDNSKEY)
 	parentKeyResp.Response = true
-	parentKeyResp.Answer = []dns.RR{key}
+	parentKeyResp.Answer = []dns.RR{key, signRRSetRes(t, key, priv, []dns.RR{key})}
 
 	// NSEC for sub.parent.test. proving the name exists but has types A, RRSIG, NSEC (no NS bit)
 	subNSEC := &dns.NSEC{

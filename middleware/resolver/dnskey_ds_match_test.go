@@ -2,9 +2,12 @@ package resolver
 
 import (
 	"context"
+	"crypto"
+	"net"
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/semihalev/sdns/middleware"
 )
 
 // GHSA-9j6c-f37f-262f: a DNSKEY RRset is authenticated only by a
@@ -38,6 +41,82 @@ func TestVerifyDNSSECDNSKEYSignedByKeyWithoutDS(t *testing.T) {
 	ok, err = r.verifyDNSSEC(ctx, zone, zone, keyResp(signRRSetRes(t, ksk, kskPriv, rrset)), parentDS)
 	if !ok || err != nil {
 		t.Fatalf("DNSKEY RRset signed by the DS-matched key: verifyDNSSEC = (%v, %v), want secure", ok, err)
+	}
+}
+
+// The DNSKEY response verifyDNSSEC validates an answer with can come
+// from the shared cache, which also holds replies nothing validated.
+// Its RRset must still be authenticated by a DS-matched key before any
+// key in it signs the answer.
+func TestVerifyDNSSECCachedDNSKEYSignedByKeyWithoutDS(t *testing.T) {
+	zone := "example.test."
+	ksk, kskPriv := makeZoneKeyRes(t, zone)
+	rogue, roguePriv := makeZoneKeyRes(t, zone)
+	parentDS := []dns.RR{ksk.ToDS(dns.SHA256)}
+	keys := []dns.RR{ksk, rogue}
+
+	a := &dns.A{
+		Hdr: dns.RR_Header{Name: "www." + zone, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+		A:   net.ParseIP("198.51.100.66").To4(),
+	}
+	resp := new(dns.Msg)
+	resp.SetQuestion(a.Hdr.Name, dns.TypeA)
+	resp.Response = true
+	resp.Answer = []dns.RR{a, signRRSetRes(t, rogue, roguePriv, []dns.RR{a})}
+
+	for _, tc := range []struct {
+		name   string
+		signer *dns.DNSKEY
+		priv   crypto.PrivateKey
+		secure bool
+	}{
+		{"rogue key signs the cached DNSKEY RRset", rogue, roguePriv, false},
+		{"DS key signs the cached DNSKEY RRset", ksk, kskPriv, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyResp := new(dns.Msg)
+			keyResp.SetQuestion(zone, dns.TypeDNSKEY)
+			keyResp.Response = true
+			keyResp.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, tc.signer, tc.priv, keys))
+
+			r := &Resolver{}
+			var store middleware.Store = &cannedDNSSECStore{byQtype: map[uint16]*dns.Msg{dns.TypeDNSKEY: keyResp}}
+			r.store.Store(&store)
+
+			ok, err := r.verifyDNSSEC(context.Background(), zone, zone, resp, parentDS)
+			if tc.secure && (!ok || err != nil) {
+				t.Fatalf("verifyDNSSEC = (%v, %v), want secure", ok, err)
+			}
+			if !tc.secure && ok {
+				t.Fatalf("verifyDNSSEC = (%v, %v), want bogus", ok, err)
+			}
+		})
+	}
+}
+
+// Only the DNSKEY RRset is held to the DS-matched key. Every other RRset
+// in the same response, here a SOA in the authority section, is signed
+// by whichever key of the authenticated set the zone uses, a ZSK.
+func TestVerifyDNSSECDNSKEYResponseAuthoritySignedByZSK(t *testing.T) {
+	zone := "example.test."
+	ksk, kskPriv := makeZoneKeyRes(t, zone)
+	zsk, zskPriv := makeZoneKeyRes(t, zone)
+	parentDS := []dns.RR{ksk.ToDS(dns.SHA256)}
+	keys := []dns.RR{ksk, zsk}
+
+	soa := &dns.SOA{
+		Hdr: dns.RR_Header{Name: zone, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 300},
+		Ns:  "ns." + zone, Mbox: "hostmaster." + zone, Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 300,
+	}
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, ksk, kskPriv, keys))
+	resp.Ns = []dns.RR{soa, signRRSetRes(t, zsk, zskPriv, []dns.RR{soa})}
+
+	ok, err := (&Resolver{}).verifyDNSSEC(context.Background(), zone, zone, resp, parentDS)
+	if !ok || err != nil {
+		t.Fatalf("verifyDNSSEC = (%v, %v), want secure", ok, err)
 	}
 }
 
