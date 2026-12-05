@@ -221,6 +221,30 @@ func TestClientExchange_QuestionMismatch(t *testing.T) {
 	}
 }
 
+// With SkipQuestionCheck the UDP read loop takes a reply with another
+// question as the answer at once, rather than waiting it out to a
+// deadline the caller may not have set.
+func TestClientExchange_SkipQuestionCheckUDP(t *testing.T) {
+	addr, stop := startServer(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Question = []dns.Question{{Name: "other.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}}
+		_ = w.WriteMsg(m)
+	})
+	defer stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := &Client{Proto: "udp", SkipQuestionCheck: true}
+	resp, _, err := c.Exchange(ctx, newReq(), addr)
+	if err != nil {
+		t.Fatalf("Exchange = %v, want the reply", err)
+	}
+	if len(resp.Question) != 1 || resp.Question[0].Name != "other.test." {
+		t.Fatalf("got %v, want the reply with the other question", resp)
+	}
+}
+
 // A bare FORMERR is taken only by the resolver, which retries without
 // EDNS. A Client caller has no such retry, so it must not get a reply
 // with no question back as an answer.

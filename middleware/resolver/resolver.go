@@ -3199,6 +3199,14 @@ func (r *Resolver) internalExchange(ctx context.Context, req *dns.Msg) (*dns.Msg
 // deployments construct a Resolver without one. In that case only
 // the direct-upstream path runs; nothing is cached or read.
 func (r *Resolver) subQuery(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	msg, _, err := r.subQueryValidated(ctx, req)
+	return msg, err
+}
+
+// subQueryValidated is subQuery that also reports whether this request
+// validated the reply: resolved here, not taken from the shared cache,
+// and authenticated (AD) by that resolution.
+func (r *Resolver) subQueryValidated(ctx context.Context, req *dns.Msg) (*dns.Msg, bool, error) {
 	store := r.store.Load()
 	if store != nil {
 		var (
@@ -3211,11 +3219,11 @@ func (r *Resolver) subQuery(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 			msg, ok = (*store).Get(req)
 		}
 		if ok {
-			return msg, nil
+			return msg, false, nil
 		}
 	}
 	if err := middleware.DebitRecursionWork(ctx, middleware.RecursionWorkInternalQuery); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Clear RD/AD before hitting authoritative servers.
@@ -3251,7 +3259,7 @@ func (r *Resolver) subQuery(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 	// Resolver{} directly rely on this fail-closed path rather than
 	// a panic deep in resolve().
 	if r.rootServers == nil {
-		return nil, errNoRootServers
+		return nil, false, errNoRootServers
 	}
 
 	child := &resolveState{
@@ -3273,12 +3281,13 @@ func (r *Resolver) subQuery(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 	resp, err := r.resolve(ctx, child)
 	if child.work != nil {
 		if workErr := child.work.EnforcementError(); workErr != nil {
-			return nil, workErr
+			return nil, false, workErr
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	validated := resp != nil && resp.AuthenticatedData && !req.CheckingDisabled
 	if store != nil && resp != nil {
 		// Bound the entry to the delegation cut the sub-resolution
 		// walked (its terminal noteCut calls fed the same ctx sink).
@@ -3298,7 +3307,7 @@ func (r *Resolver) subQuery(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 			(*store).SetFromResponse(resp, req.CheckingDisabled, until)
 		}
 	}
-	return resp, nil
+	return resp, validated, nil
 }
 
 func (r *Resolver) lookupNSAddrV4(ctx context.Context, qname string, cd bool) (addrs []netip.Addr, ttl uint32, fromCache bool, err error) {
@@ -3731,7 +3740,12 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	keyReq.SetQuestion(signer, dns.TypeDNSKEY)
 	keyReq.SetEdns0(dnsutil.DefaultMsgSize, true)
 
-	var msg *dns.Msg
+	var (
+		msg *dns.Msg
+		// keysValidated: this request's own resolution of the key
+		// query already authenticated the DNSKEY RRset against its DS.
+		keysValidated bool
+	)
 
 	q := resp.Question[0]
 
@@ -3739,7 +3753,7 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	// keys is still the signer's DNSKEY response, and must be the RRset
 	// the DS check below authenticates.
 	if q.Qtype != dns.TypeDNSKEY || !strings.EqualFold(q.Name, signer) {
-		msg, err = r.subQuery(ctx, keyReq)
+		msg, keysValidated, err = r.subQueryValidated(ctx, keyReq)
 		if err != nil {
 			return
 		}
@@ -3791,34 +3805,42 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 		return false, fmt.Errorf("DS RR set empty")
 	}
 
-	dsKeys, unsupportedOnly, err := dnssec.MatchDSWithWork(keys, parentdsRR, r.dnssecWork(ctx))
-	if err != nil {
-		zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "error", err.Error(), "unsupported only", unsupportedOnly)
-		if unsupportedOnly {
-			// Every DS digest was unsupported, RFC 6840 §5.2
-			// requires treating the zone as if DNSSEC were absent
-			// (insecure), not bogus.
-			return false, nil
-		}
-		return
-	}
-
 	// The DNSKEY RRset itself is authenticated only by a key the parent
 	// DS points at (RFC 4035 §5.2); every key in it is trusted once that
 	// RRset is. msg may come from the shared cache, which also holds
-	// replies no one validated, so its RRset is checked here each time.
+	// replies no one validated, so its RRset is checked here unless this
+	// request's own resolution of it just did. A signer DNSKEY RRset resp
+	// carries is held to the same rule, and when resp is msg it is that
+	// same RRset: the rest of resp is what the full key set checks, each
+	// signature once.
 	keySet, _ := splitDNSKEYRRset(msg, signer)
-	if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, keySet, r.dnssecWork(ctx)); err != nil || !ok {
-		return
-	}
-
-	// A signer DNSKEY RRset resp carries is held to the same rule, and
-	// when resp is msg it was just verified: the rest of resp is what
-	// the full key set checks, each signature once.
 	respKeySet, rest := splitDNSKEYRRset(resp, signer)
+	var dsChecked []*dns.Msg
+	if !keysValidated {
+		dsChecked = append(dsChecked, keySet)
+	}
 	if resp != msg && len(respKeySet.Answer) > 0 {
-		if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, respKeySet, r.dnssecWork(ctx)); err != nil || !ok {
-			return
+		dsChecked = append(dsChecked, respKeySet)
+	}
+	if len(dsChecked) > 0 {
+		// Only a key that signs one of these RRsets is matched against
+		// the DS: in a rollover the parent lists a KSK that signs nothing
+		// yet, and digesting it would spend the DS budget for no proof.
+		dsKeys, unsupportedOnly, dsErr := dnssec.MatchDSWithWork(signingKeys(keys, dsChecked), parentdsRR, r.dnssecWork(ctx))
+		if dsErr != nil {
+			zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "error", dsErr.Error(), "unsupported only", unsupportedOnly)
+			if unsupportedOnly {
+				// Every DS digest was unsupported, RFC 6840 §5.2
+				// requires treating the zone as if DNSSEC were absent
+				// (insecure), not bogus.
+				return false, nil
+			}
+			return false, dsErr
+		}
+		for _, set := range dsChecked {
+			if ok, err = dnssec.VerifyRRSIGWithWork(signer, dsKeys, set, r.dnssecWork(ctx)); err != nil || !ok {
+				return
+			}
 		}
 	}
 
@@ -3837,6 +3859,21 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 	}
 
 	return true, nil
+}
+
+// signingKeys keeps the keys whose tag one of the RRSIGs in sets names.
+func signingKeys(keys map[uint16][]*dns.DNSKEY, sets []*dns.Msg) map[uint16][]*dns.DNSKEY {
+	signing := make(map[uint16][]*dns.DNSKEY)
+	for _, set := range sets {
+		for _, rr := range set.Answer {
+			if sig, ok := rr.(*dns.RRSIG); ok {
+				if k, found := keys[sig.KeyTag]; found {
+					signing[sig.KeyTag] = k
+				}
+			}
+		}
+	}
+	return signing
 }
 
 // splitDNSKEYRRset splits msg into the signer's DNSKEY RRset in its

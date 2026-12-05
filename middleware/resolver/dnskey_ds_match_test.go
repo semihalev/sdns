@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/semihalev/sdns/config"
+	"github.com/semihalev/sdns/internal/dnsutil"
 	"github.com/semihalev/sdns/middleware"
 )
 
@@ -162,6 +164,36 @@ func TestHermeticDNSSECDNSKEYSignedByKeyWithoutDS(t *testing.T) {
 	}
 }
 
+// With the delegation cached and the zone's keys not, an answer fetches
+// the DNSKEY RRset, and that resolution authenticates it against the DS.
+// The answer's own check does not verify the same signature again: two
+// signature checks, the key set's and the answer's.
+func TestHermeticDNSSECFetchedKeysVerifiedOnce(t *testing.T) {
+	net := newHermeticNet(t)
+	zone := net.Delegate("once.test.")
+	zone.Serve(mustRR(t, "a.once.test. 300 IN A 192.0.2.1"))
+	zone.Serve(mustRR(t, "b.once.test. 300 IN A 192.0.2.2"))
+	handler := net.Handler()
+
+	if resp := hermeticAsk(t, handler, "a.once.test.", dns.TypeA); resp.Rcode != dns.RcodeSuccess || !resp.AuthenticatedData {
+		t.Fatalf("warm-up: rcode %s, AD %v", dns.RcodeToString[resp.Rcode], resp.AuthenticatedData)
+	}
+
+	limits := config.RecursionFirewallConfig{Mode: config.RecursionFirewallModeEnforce, MaxSignatureChecks: 2}
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), middleware.MustRecursionWorkPolicyFromConfig(limits))
+	req := new(dns.Msg)
+	req.SetEdns0(dnsutil.DefaultMsgSize, true)
+	req.SetQuestion("b.once.test.", dns.TypeA)
+	resp := handler.handle(ctx, req)
+	if resp.Rcode != dns.RcodeSuccess || !resp.AuthenticatedData {
+		t.Fatalf("rcode %s, AD %v, signature checks %d: want a secure answer within two",
+			dns.RcodeToString[resp.Rcode], resp.AuthenticatedData, ledger.Snapshot().SignatureChecks)
+	}
+	if got := ledger.Snapshot().SignatureChecks; got != 2 {
+		t.Fatalf("signature checks = %d, want 2", got)
+	}
+}
+
 // A question for the signer's keys in another case is still the signer's
 // DNSKEY response. Its own RRset, here signed by a rogue key, is what the
 // DS check must judge, not the one a lookup for the keys finds, here a
@@ -189,6 +221,39 @@ func TestVerifyDNSSECMixedCaseDNSKEYQuestion(t *testing.T) {
 
 	if ok, err := r.verifyDNSSEC(context.Background(), zone, zone, resp, parentDS); ok || err == nil {
 		t.Fatalf("mixed-case DNSKEY response signed by a key without a DS: verifyDNSSEC = (%v, %v), want bogus", ok, err)
+	}
+}
+
+// In a KSK rollover the parent lists the old and the new KSK while only
+// the old one signs the DNSKEY RRset. The new one proves nothing yet, so
+// the chain costs the one digest of the key that signs.
+func TestVerifyDNSSECRolloverDigestsOnlyTheSigningKSK(t *testing.T) {
+	zone := "example.test."
+	oldKSK, oldPriv := makeZoneKeyRes(t, zone)
+	newKSK, _ := makeZoneKeyRes(t, zone)
+	parentDS := []dns.RR{oldKSK.ToDS(dns.SHA256), newKSK.ToDS(dns.SHA256)}
+	keys := []dns.RR{oldKSK, newKSK}
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, oldKSK, oldPriv, keys))
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), middleware.RecursionWorkPolicy{
+		Mode:                    middleware.RecursionWorkEnforce,
+		MaxDNSKEYCandidates:     4,
+		MaxRRsetSignatureChecks: 8,
+		MaxSignatureChecks:      8,
+		MaxDSDigests:            1,
+		MaxNSEC3Hashes:          8,
+		MaxConcurrentCrypto:     1,
+	})
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+	if !ok || err != nil {
+		t.Fatalf("verifyDNSSEC with one DS digest = (%v, %v), want secure", ok, err)
+	}
+	if got := ledger.Snapshot().DSDigests; got != 1 {
+		t.Fatalf("DS digests = %d, want 1", got)
 	}
 }
 

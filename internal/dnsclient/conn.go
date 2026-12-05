@@ -34,6 +34,9 @@ type Conn struct {
 	// a query with an OPT record, for a caller that retries such a query
 	// without EDNS (RFC 6891 §7). Off, it is a mismatch like any other.
 	AcceptBareFormErr bool
+	// SkipQuestionCheck takes a reply whatever its question section, the
+	// Client option of the same name. The ID, QR and opcode checks stay.
+	SkipQuestionCheck bool
 	cancelInterrupt   cancelInterruptState
 }
 
@@ -125,7 +128,7 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 // an OPT it is not the EDNS refusal, and no caller retries it, so it
 // is skipped like any other mismatch.
 func (co *Conn) answersQuestion(req, r *dns.Msg) bool {
-	if len(req.Question) == 0 || QuestionMatches(req.Question[0], r.Question) {
+	if co.SkipQuestionCheck || len(req.Question) == 0 || QuestionMatches(req.Question[0], r.Question) {
 		return true
 	}
 	return co.AcceptBareFormErr && req.IsEdns0() != nil &&

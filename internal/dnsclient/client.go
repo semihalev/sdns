@@ -3,7 +3,6 @@ package dnsclient
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"net"
 	"net/http"
 	"time"
@@ -73,6 +72,7 @@ func (c *Client) Exchange(ctx context.Context, req *dns.Msg, addr string) (*dns.
 		return nil, 0, err
 	}
 
+	co.SkipQuestionCheck = c.SkipQuestionCheck
 	c.setDeadline(ctx, co)
 
 	// net.Conn operations do not observe cancellation after DialContext has
@@ -86,11 +86,9 @@ func (c *Client) Exchange(ctx context.Context, req *dns.Msg, addr string) (*dns.
 	if ctxErr := contextutil.EffectiveError(ctx); ctxErr != nil {
 		return nil, rtt, ctxErr
 	}
-	// (*Conn).Exchange already enforces the question guard. When a caller
-	// opts out, tolerate only that specific error and keep the response;
-	// every other error (ID mismatch, read failure) is still fatal.
-	toleratedQuestionMismatch := c.SkipQuestionCheck && errors.Is(err, ErrQuestion)
-	if err != nil && !toleratedQuestionMismatch {
+	// (*Conn).Exchange enforces the question guard, in the UDP read loop
+	// too, unless the caller opted out through co.SkipQuestionCheck.
+	if err != nil {
 		return nil, rtt, err
 	}
 
