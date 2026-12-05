@@ -14,7 +14,7 @@ import (
 )
 
 // httpErrors counts DoH responses sent with a 4xx or 5xx status.
-// Labelled by status code (closed set: 400/405/415/500) so operators
+// Labelled by status code (closed set: 400/405/415/500/503) so operators
 // can distinguish bad-request floods from server-side decode
 // failures. The 200-path is not counted here, that's what
 // dns_queries_total already measures.
@@ -28,7 +28,13 @@ var (
 	httpErr405 = httpErrors.Register("405")
 	httpErr415 = httpErrors.Register("415")
 	httpErr500 = httpErrors.Register("500")
+	httpErr503 = httpErrors.Register("503")
 )
+
+// WriteHTTPError answers a DoH request with an error status from outside
+// this package, such as a listener refusing it for capacity, counted
+// like every other.
+func WriteHTTPError(w http.ResponseWriter, code int) { writeHTTPError(w, code) }
 
 // writeHTTPError replaces http.Error + manual metric increments so
 // every error response goes through one bookkeeping site. Unknown
@@ -45,6 +51,8 @@ func writeHTTPError(w http.ResponseWriter, code int) {
 		httpErr415.Inc()
 	case http.StatusInternalServerError:
 		httpErr500.Inc()
+	case http.StatusServiceUnavailable:
+		httpErr503.Inc()
 	default:
 		httpErrors.WithLabelValues(strconv.Itoa(code)).Inc()
 	}

@@ -8,11 +8,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/semihalev/sdns/internal/metric"
 )
 
 func refused(err error) bool {
@@ -111,6 +114,29 @@ func TestDoH3ConnectionCapCountsHandshakes(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
+// dohHTTPErrors reads dns_doh_http_errors_total for code out of the
+// default registry: the counter is unexported in package doh.
+func dohHTTPErrors(code string) float64 {
+	metric.FlushAll()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		return 0
+	}
+	for _, f := range families {
+		if f.GetName() != "dns_doh_http_errors_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "code" && l.GetValue() == code {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
 // Requests beyond the plan's jobs are answered 503 at once instead of
 // being held, whatever the connection's stream limit allows.
 func TestDoH3RequestCap(t *testing.T) {
@@ -121,6 +147,10 @@ func TestDoH3RequestCap(t *testing.T) {
 		<-release
 	})
 	addr := serveListener(t, newDOH3Listener([]string{"127.0.0.1:0"}, blocking, certs, resourcePlan{doh3Conns: 4, doh3Jobs: 1}))[0]
+	// A failure must not leave the handler holding the drain open.
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 
 	insecure := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // loopback test server
 	rt := &http3.Transport{TLSClientConfig: insecure}
@@ -137,6 +167,7 @@ func TestDoH3RequestCap(t *testing.T) {
 	}()
 	<-entered
 
+	before := dohHTTPErrors("503")
 	resp, err := c.Get("https://" + addr + "/")
 	if err != nil {
 		t.Fatalf("second request: %v", err)
@@ -145,8 +176,16 @@ func TestDoH3RequestCap(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("second request: status %d, want 503", resp.StatusCode)
 	}
+	// The refusal is a DoH error like any other: a page on another
+	// origin can read it, and the error metric counts it.
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("503 Access-Control-Allow-Origin = %q, want *", got)
+	}
+	if got := dohHTTPErrors("503") - before; got != 1 {
+		t.Fatalf("dns_doh_http_errors_total{code=503} rose by %v, want 1", got)
+	}
 
-	close(release)
+	unblock()
 	if err := <-first; err != nil {
 		t.Fatalf("first request: %v", err)
 	}
@@ -199,6 +238,66 @@ func TestDoH3StalledBodyGivesSlotBack(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("a stalled body kept the slot: next request got %d", resp.StatusCode)
 		}
+	}
+}
+
+// Once Shutdown starts, a new connection is refused while a request
+// already being served still gets its answer.
+func TestDoH3ShutdownRefusesNewConnections(t *testing.T) {
+	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	blocking := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		entered <- struct{}{}
+		<-release
+	})
+	d := newDOH3Listener([]string{"127.0.0.1:0"}, blocking, certs, resourcePlan{doh3Conns: 4, doh3Jobs: 1})
+	addr := serveListener(t, d)[0]
+	// A failure must not leave the handler holding the drain open.
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	insecure := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // loopback test server
+	rt := &http3.Transport{TLSClientConfig: insecure}
+	defer rt.Close()
+	first := make(chan error, 1)
+	go func() {
+		resp, err := (&http.Client{Transport: rt, Timeout: 5 * time.Second}).Get("https://" + addr + "/")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("status %d", resp.StatusCode)
+			}
+		}
+		first <- err
+	}()
+	<-entered
+
+	shut := make(chan error, 1)
+	go func() { shut <- d.Shutdown(context.Background()) }()
+
+	// Serving goes false once every accept loop has stopped; past that
+	// no one accepts a connection, so none may finish a handshake.
+	for deadline := time.Now().Add(3 * time.Second); d.Serving(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the accept loops did not stop at shutdown")
+		}
+	}
+	h3 := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}} //nolint:gosec // loopback test server
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	conn, err := quic.DialAddr(ctx, addr, h3, nil)
+	cancel()
+	if err == nil {
+		_ = conn.CloseWithError(0, "")
+		t.Fatal("a new connection completed its handshake during shutdown")
+	}
+
+	unblock()
+	if err := <-first; err != nil {
+		t.Fatalf("the request in flight at shutdown: %v", err)
+	}
+	if err := <-shut; err != nil {
+		t.Fatalf("shutdown: %v", err)
 	}
 }
 

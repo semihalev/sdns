@@ -12,6 +12,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/semihalev/sdns/server/doh"
 	"github.com/semihalev/zlog/v2"
 )
 
@@ -93,7 +94,8 @@ func (d *doh3Listener) limit(h http.Handler) http.Handler {
 			_ = rc.SetWriteDeadline(now.Add(d.writeTimeout))
 			h.ServeHTTP(w, r)
 		default:
-			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			setDoHHeaders(w)
+			doh.WriteHTTPError(w, http.StatusServiceUnavailable)
 		}
 	})
 }
@@ -203,12 +205,20 @@ func (d *doh3Listener) Shutdown(ctx context.Context) error {
 	srv := d.srv
 	pcs := d.pcs
 	trs := d.trs
+	lns := d.lns
 	d.mu.Unlock()
 	if srv == nil {
 		return nil
 	}
 
 	zlog.Info("DNS server stopping", "net", "doh-h3", "addr", d.Addr())
+	// srv.Shutdown closes only listeners it opened itself, so ours would
+	// go on finishing handshakes no one accepts while the drain runs.
+	// Closed first, they refuse new connections and leave the accepted
+	// ones to finish their requests.
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
 	// Shutdown sends a GOAWAY and waits for in-flight requests to
 	// complete within ctx, rather than aborting them mid-stream the
 	// way Close would. If ctx fires before drain completes, Shutdown
