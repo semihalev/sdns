@@ -377,14 +377,8 @@ func scanRollingHosts(input io.Reader, out *bufio.Writer, local bool) (skipped i
 rows:
 	for firstRow, eof := true, false; !eof; firstRow = false {
 		line, readErr := reader.ReadSlice('\n')
-		if readErr == bufio.ErrBufferFull {
-			skipped++
-			for readErr == bufio.ErrBufferFull {
-				_, readErr = reader.ReadSlice('\n')
-			}
-			line = nil
-		}
-		if readErr != nil && readErr != io.EOF {
+		long := readErr == bufio.ErrBufferFull
+		if readErr != nil && readErr != io.EOF && !long {
 			return skipped, readErr
 		}
 		eof = readErr == io.EOF
@@ -393,13 +387,25 @@ rows:
 		}
 		line, _, _ = bytes.Cut(line, []byte{'#'})
 		line = bytes.TrimSpace(line)
+		if !local && !usable && len(line) != 0 && (line[0] == '<' || line[0] == '{' || line[0] == '[' && rollingJSONArrayStart(line)) {
+			return skipped + 1, fmt.Errorf("feed returned an HTML, XML, or JSON document")
+		}
+		if long {
+			// Only the start of an oversized row is checked; the row is dropped.
+			skipped++
+			for readErr == bufio.ErrBufferFull {
+				_, readErr = reader.ReadSlice('\n')
+			}
+			if readErr != nil && readErr != io.EOF {
+				return skipped, readErr
+			}
+			eof = readErr == io.EOF
+			continue
+		}
 		if len(line) == 0 {
 			continue
 		}
 		if !local {
-			if !usable && (line[0] == '<' || line[0] == '{') {
-				return skipped + 1, fmt.Errorf("feed returned an HTML, XML, or JSON document")
-			}
 			if line[0] == '[' || line[0] == '<' {
 				skipped++
 				continue
@@ -443,6 +449,19 @@ rows:
 		return skipped, fmt.Errorf("feed has no usable rules (%d malformed rows)", skipped)
 	}
 	return skipped, nil
+}
+
+// A bracketed line opens a JSON array if three tokens decode or the line ends
+// first, even inside a token cut short at a '#'.
+func rollingJSONArrayStart(line []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.UseNumber() // a number beyond float64 is still JSON
+	for range 3 { // "[", the first value or "]", and what follows it
+		if _, err := d.Token(); err != nil {
+			return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+		}
+	}
+	return true
 }
 
 func rollingIPAddress(field []byte) bool {

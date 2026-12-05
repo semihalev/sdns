@@ -1774,15 +1774,23 @@ func TestCompactLocalSkipsFIFO(t *testing.T) {
 }
 
 func TestCompactRemoteHostsParsing(t *testing.T) {
-	const input = "\ufeff0.0.0.0 BOm.Test\n # comment\r\nUPPER.Example\n*.EXAMPLE.\t#wildcard\n0.0.0.0 a.test B.TEST.\n2001:DB8::7\tc.test\u2003D.test\nfe80::1%eth0 zoned.test\na\\.b.test.\nBücher.Test\n.\n" +
-		"0.0.0.0\n0.0.0.0 skip.test bad..name.test\n[Adblock Plus 2.0]\na.test b.test\n0.0.0.0 invalid-\xff.test\n"
+	const input = "\ufeff[Adblock Plus 2.0]\n[::1] ignored.test\n[2001:db8::1] ignored.test\n[Adblock Plus 2.0] ! generated\n" +
+		"0.0.0.0 BOm.Test\n # comment\r\nUPPER.Example\n*.EXAMPLE.\t#wildcard\n0.0.0.0 a.test B.TEST.\n2001:DB8::7\tc.test\u2003D.test\nfe80::1%eth0 zoned.test\na\\.b.test.\nBücher.Test\n.\n" +
+		"0.0.0.0\n0.0.0.0 skip.test bad..name.test\na.test b.test\n0.0.0.0 invalid-\xff.test\n"
 	const expected = "bom.test.\nupper.example.\n*.example.\na.test.\nb.test.\nc.test.\nd.test.\nzoned.test.\na\\.b.test.\nbücher.test.\n.\n"
 	c := compactManager{refreshContext: t.Context()}
 	var out bytes.Buffer
-	if skipped, err := c.emitRollingResponse(&out, strings.NewReader(input)); err != nil || skipped != 5 || out.String() != expected {
+	if skipped, err := c.emitRollingResponse(&out, strings.NewReader(input)); err != nil || skipped != 8 || out.String() != expected {
 		t.Fatalf("parse = %q, skipped %d, error %v", out.String(), skipped, err)
 	}
-	for _, bad := range []string{"not-an-ip a.test\n", "double..dot\n", strings.Repeat("a", 64) + ".test", `bare\`, "<html>\nvalid.test\n</html>\n", "{\n\"error\": \"temporarily unavailable\"\n}\n"} {
+	for _, bad := range []string{
+		"not-an-ip a.test\n", "double..dot\n", strings.Repeat("a", 64) + ".test", `bare\`,
+		"<html>\nvalid.test\n</html>\n", "{\n\"error\": \"temporarily unavailable\"\n}\n",
+		"[\n]\n", "[\t\"a.test\",\n  \"b.test\"\n]\n", "[[\"a.test\"]\n]\n",
+		"[1\n]\n", "[1e309\n]\n", "[true,\nfalse\n]\n", "[\r\"a.test\",\n\"b.test\"\n]\n",
+		"[\"https://example.com/page#top\",\n\"https://example.com/other\"\n]\n",
+		"[\"" + strings.Repeat("a", bufio.MaxScanTokenSize) + "\",\ntrue\n]\n",
+	} {
 		if _, err := scanRollingHosts(strings.NewReader(bad), bufio.NewWriter(io.Discard), false); err == nil {
 			t.Errorf("accepted malformed feed %q", bad)
 		}
