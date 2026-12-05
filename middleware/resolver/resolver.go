@@ -3865,11 +3865,12 @@ func (r *Resolver) verifyKeySetsByDS(ctx context.Context, signer, signed string,
 		return false, nil
 	}
 	matched := make(map[*dns.DNSKEY]error)
-	trust := func(k *dns.DNSKEY) error {
+	trust := func(k *dns.DNSKEY, ready func() error) error {
 		if err, seen := matched[k]; seen {
 			return err
 		}
-		_, _, err := dnssec.MatchDSWithWork(map[uint16][]*dns.DNSKEY{dnssec.KeyTag(k): {k}}, parentdsRR, r.dnssecWork(ctx))
+		work := readyDSWork{DSDigestWork: r.dnssecWork(ctx), ready: ready}
+		_, _, err := dnssec.MatchDSWithWork(map[uint16][]*dns.DNSKEY{dnssec.KeyTag(k): {k}}, parentdsRR, work)
 		if !dnssec.IsWorkError(err) {
 			matched[k] = err
 		}

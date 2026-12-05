@@ -416,12 +416,18 @@ func VerifyRRSIGWithWork(
 // key against the DS, a key is digested only when its signature is next
 // to be tried, and an expired signature costs no digest. A trust error
 // skips the key like a failed signature; a work error ends the check.
+//
+// Trust calls ready just before it spends a DS digest on the key: ready
+// fails with a work error when the RRset has no signature check left for
+// the key, so no digest is spent on a key that could not be tried. A key
+// trust rules out without a digest, its tag in no DS or its match already
+// refused, is skipped without asking, as it would be with checks left.
 func VerifyRRSIGTrustedWithWork(
 	signer string,
 	keys map[uint16][]*dns.DNSKEY,
 	msg *dns.Msg,
 	work SignatureWork,
-	trust func(*dns.DNSKEY) error,
+	trust func(k *dns.DNSKEY, ready func() error) error,
 ) (bool, error) {
 	return verifyRRSIGWithWork(signer, keys, msg, work, trust)
 }
@@ -431,7 +437,7 @@ func verifyRRSIGWithWork(
 	keys map[uint16][]*dns.DNSKEY,
 	msg *dns.Msg,
 	work SignatureWork,
-	trust func(*dns.DNSKEY) error,
+	trust func(k *dns.DNSKEY, ready func() error) error,
 ) (bool, error) {
 	if len(keys) == 0 {
 		return false, ErrMissingDNSKEY
@@ -727,7 +733,7 @@ func verifyOneSigTrusted(
 	sig *dns.RRSIG,
 	work SignatureWork,
 	rrsetUsed *uint32,
-	trust func(*dns.DNSKEY) error,
+	trust func(k *dns.DNSKEY, ready func() error) error,
 ) error {
 	candidates, ok := keys[sig.KeyTag]
 	if !ok || len(candidates) == 0 {
@@ -778,23 +784,24 @@ func verifyOneSigTrusted(
 
 	var lastErr error = ErrMissingDNSKEY
 	var candidateUsed uint32
+	// ready is asked by trust ahead of a DS digest: a key that could not
+	// be tried for want of a signature check is not worth one.
+	ready := func() error {
+		if work == nil {
+			return nil
+		}
+		return wrapWorkError(work.CheckRRsetSignature(*rrsetUsed))
+	}
 	for _, k := range eligible {
 		if work != nil {
 			if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
 				return wrapWorkError(err)
 			}
 		}
-		// Ahead of trust: a key that could not be tried for want of a
-		// signature check is not worth a DS digest.
-		if work != nil {
-			if err := work.CheckRRsetSignature(*rrsetUsed); err != nil {
-				return wrapWorkError(err)
-			}
-		}
 		if trust != nil {
 			// A key trust rejects was still a candidate: it may have cost
 			// a DS digest, so it counts toward the same-tag cap.
-			if err := trust(k); err != nil {
+			if err := trust(k, ready); err != nil {
 				if IsWorkError(err) {
 					return err
 				}
@@ -802,6 +809,9 @@ func verifyOneSigTrusted(
 				lastErr = err
 				continue
 			}
+		}
+		if err := ready(); err != nil {
+			return err
 		}
 
 		err := runSignatureVerification(work, k, sig, set)

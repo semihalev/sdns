@@ -83,6 +83,21 @@ func (r *Resolver) dnssecWork(ctx context.Context) dnssecWorkBudget {
 	return dnssecWorkBudget{ctx: ctx, limiter: r.cryptoLimiter}
 }
 
+// readyDSWork asks ready before each DS digest it begins, so a key that
+// no DS can match, by tag, algorithm or digest length, is ruled out
+// without asking.
+type readyDSWork struct {
+	dnssec.DSDigestWork
+	ready func() error
+}
+
+func (w readyDSWork) BeginDSDigest() (func(), error) {
+	if err := w.ready(); err != nil {
+		return nil, err
+	}
+	return w.DSDigestWork.BeginDSDigest()
+}
+
 func isDNSSECWorkError(err error) bool {
 	return dnssec.IsWorkError(err) || errors.Is(err, middleware.ErrRecursionWorkLimit)
 }

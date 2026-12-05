@@ -386,6 +386,44 @@ func TestVerifyDNSSECRRsetSignatureLimitSpansKeys(t *testing.T) {
 	}
 }
 
+// A key the parent lists no DS for is ruled out without a digest, so it
+// does not ask the RRset signature limit, spent by the key ahead of it:
+// the check ends in the ordinary DS failure, cacheable and not EDE 5,
+// and shadow mode records no crossing.
+func TestVerifyDNSSECKeyWithoutDSSkipsRRsetSignatureLimit(t *testing.T) {
+	zone := "example.test."
+	firstKSK, _, secondKSK, secondPriv := orderedKSKs(t, zone)
+	parentDS := []dns.RR{firstKSK.ToDS(dns.SHA256)}
+	keys := []dns.RR{firstKSK, secondKSK}
+
+	// Signed by the second key's private key under the first key's tag,
+	// it fails the first key's public-key check and spends the limit.
+	bad := signRRSetRes(t, secondKSK, secondPriv, keys)
+	bad.KeyTag = firstKSK.KeyTag()
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), bad, signRRSetRes(t, secondKSK, secondPriv, keys))
+
+	for _, mode := range []middleware.RecursionWorkMode{middleware.RecursionWorkEnforce, middleware.RecursionWorkShadow} {
+		policy := dsWorkPolicy(8, 1)
+		policy.Mode = mode
+		ctx, ledger := middleware.EnsureRecursionWork(context.Background(), policy)
+		ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+		if ok || err == nil || dnssec.IsWorkError(err) {
+			t.Fatalf("mode %d: verifyDNSSEC = (%v, %v), want an ordinary failure", mode, ok, err)
+		}
+		snap := ledger.Snapshot()
+		if snap.RRsetSignatureChecksExhausted {
+			t.Fatalf("mode %d: the RRset signature limit was recorded as crossed", mode)
+		}
+		if snap.SignatureChecks != 1 || snap.DSDigests != 1 {
+			t.Fatalf("mode %d: signature checks = %d, DS digests = %d, want 1 and 1", mode, snap.SignatureChecks, snap.DSDigests)
+		}
+	}
+}
+
 // A DS whose digest is too short for its type matches no key, so no key
 // is hashed for it.
 func TestVerifyDNSSECShortDSDigestHashesNoKey(t *testing.T) {
