@@ -71,8 +71,9 @@ type RollingOptions struct {
 	// A nil stream leaves the failure fatal.
 	RetryOwner func(id string, err error) io.ReadCloser
 	// CheckOwner validates a sorted candidate before BuildRolling keeps it.
-	// count returns its unique key count and need only be called when needed.
-	CheckOwner func(id string, count func() (int, error)) error
+	// keys visits the unique candidate keys and may only be called during
+	// CheckOwner. Each key is read-only and valid until the visitor returns.
+	CheckOwner func(id string, keys func(visit func([]byte) error) error) error
 }
 
 // rollingFile identifies a digest-verified immutable file by basename.

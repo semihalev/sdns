@@ -81,6 +81,17 @@ func (c *RollingChange) reader() (*rollingKeyReader, error) {
 	return it, nil
 }
 
+// Iterate visits each unique key the change adds or removes, without saying
+// which. Call it before Close. Each key is borrowed, read-only, and valid only
+// until visit returns.
+func (c *RollingChange) Iterate(ctx context.Context, visit func([]byte) error) error {
+	var readers [1]*rollingKeyReader
+	return rollingReadMerged(ctx, readers[:], func(int) (*rollingKeyReader, uint64, error) {
+		it, err := c.reader()
+		return it, 1 << c.owner, err
+	}, func(key []byte, _ uint64) error { return visit(key) })
+}
+
 type rollingKeySet struct {
 	arena []byte
 	spans []span

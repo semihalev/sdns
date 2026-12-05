@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -945,13 +946,17 @@ func TestCompactRefreshKeepsFailedFeed(t *testing.T) {
 }
 
 func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
+	const initial = "one.test\ntwo.test\nthree.test\nfour.test\nfive.test\n"
 	for _, tc := range []struct {
-		name, replacement, confirmed string
-		rebuild                      bool
+		name, replacement, confirmation string
+		survivors                       []string
+		rebuild, restart                bool
 	}{
 		{name: "empty"},
-		{name: "duplicate survivors in rebuild", replacement: strings.Repeat("one.test\n", 4), rebuild: true},
-		{name: "different confirmation body", replacement: "one.test\n", confirmed: "four.test"},
+		{name: "duplicate survivors in delta", replacement: "one.test\n", confirmation: strings.Repeat("one.test\n", 2), survivors: []string{"one.test"}},
+		{name: "duplicate survivors in rebuild", replacement: strings.Repeat("one.test\n", 4) + "new.test\n", confirmation: "one.test\nnew.test\n", survivors: []string{"one.test", "new.test"}, rebuild: true},
+		{name: "different confirmation body", replacement: "one.test\n", confirmation: "four.test\n", survivors: []string{"four.test"}, restart: true},
+		{name: "same rules in a different order", replacement: "one.test\ntwo.test\n", confirmation: "TWO.TEST.\nONE.TEST.\n", survivors: []string{"one.test", "two.test"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := compactConfig(t) // default refresh interval is zero
@@ -960,15 +965,15 @@ func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 				pass := response.Load()
 				if pass == 0 {
 					w.Header().Set("ETag", `"before"`)
-					_, _ = io.WriteString(w, "one.test\ntwo.test\nthree.test\n")
+					_, _ = io.WriteString(w, initial)
 					return
 				}
 				if got := r.Header.Get("If-None-Match"); got != `"before"` {
 					t.Errorf("confirmation request validator = %q, want before", got)
 				}
 				w.Header().Set("ETag", `"after"`)
-				if pass == 2 && tc.confirmed != "" {
-					_, _ = io.WriteString(w, tc.confirmed+"\n")
+				if pass >= 2 && tc.confirmation != "" {
+					_, _ = io.WriteString(w, tc.confirmation)
 					return
 				}
 				_, _ = io.WriteString(w, tc.replacement)
@@ -976,6 +981,19 @@ func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 			defer server.Close()
 			cfg.BlockLists = []string{server.URL}
 			b := compactFixture(t, cfg)
+			sourceID := compactSourceID(server.URL)
+			expectHeld := func(pass int, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), "shrunk") {
+					t.Fatalf("refresh %d = %v, want shrink confirmation", pass, err)
+				}
+				for name := range strings.FieldsSeq(initial) {
+					rollingExpect(t, b, true, name)
+				}
+				if got := b.compact.manifest.RollingSourceMetadata[sourceID].ETag; got != `"before"` {
+					t.Errorf("held feed validator after refresh %d = %q, want before", pass, got)
+				}
+			}
 			response.Store(1)
 			var err error
 			if tc.rebuild {
@@ -983,20 +1001,22 @@ func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 			} else {
 				err = b.refreshCompact(true)
 			}
-			if err == nil || !strings.Contains(err.Error(), "shrunk") {
-				t.Errorf("first refresh = %v, want shrink confirmation", err)
-			}
-			rollingExpect(t, b, true, "one.test", "two.test", "three.test")
+			expectHeld(1, err)
 			response.Store(2)
-			if err := b.refreshCompact(true); err != nil {
+			err = b.refreshCompact(true)
+			if tc.restart {
+				expectHeld(2, err)
+				response.Store(3)
+				err = b.refreshCompact(true)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
-			rollingExpect(t, b, tc.replacement != "" && tc.confirmed == "", "one.test")
-			if tc.confirmed != "" {
-				rollingExpect(t, b, true, tc.confirmed)
+			for name := range strings.FieldsSeq(initial) {
+				rollingExpect(t, b, slices.Contains(tc.survivors, name), name)
 			}
-			rollingExpect(t, b, false, "two.test", "three.test")
-			if got := b.compact.manifest.RollingSourceMetadata[compactSourceID(server.URL)].ETag; got != `"after"` {
+			rollingExpect(t, b, true, tc.survivors...)
+			if got := b.compact.manifest.RollingSourceMetadata[sourceID].ETag; got != `"after"` {
 				t.Errorf("confirmed feed validator = %q, want after", got)
 			}
 		})
@@ -1771,6 +1791,18 @@ func TestCompactLocalSkipsFIFO(t *testing.T) {
 	}
 	cfg.BlocklistCompactDir = filepath.Join(cfg.Directory, "fresh")
 	rollingExpect(t, compactFixture(t, cfg), true, "after.test")
+}
+
+func TestCompactFeedFingerprintSwappedBlocks(t *testing.T) {
+	// The same 16-byte halves, paired the other way round.
+	var a, b compactFeedFingerprint
+	_ = a.add([]byte("production-east.gateway001.test."))
+	_ = a.add([]byte("production-west.gateway002.test."))
+	_ = b.add([]byte("production-east.gateway002.test."))
+	_ = b.add([]byte("production-west.gateway001.test."))
+	if a == b {
+		t.Fatal("lists that swap key halves share a fingerprint")
+	}
 }
 
 func TestCompactRemoteHostsParsing(t *testing.T) {

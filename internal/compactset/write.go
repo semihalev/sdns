@@ -356,20 +356,15 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		runs, err := sortOwner(i, body, openErr)
 		candidate := ownerRuns{owner: i, count: runs}
 		if err == nil && opt.CheckOwner != nil {
-			err = opt.CheckOwner(id, func() (int, error) {
+			err = opt.CheckOwner(id, func(visit func([]byte) error) error {
 				if err := reduceOwner(&candidate, fanIn); err != nil {
-					return 0, err
+					return err
 				}
 				var readers [fanIn]*rollingKeyReader
-				count := 0
-				err := rollingReadMerged(ctx, readers[:candidate.count], func(run int) (*rollingKeyReader, uint64, error) {
+				return rollingReadMerged(ctx, readers[:candidate.count], func(run int) (*rollingKeyReader, uint64, error) {
 					it, err := rollingReadKeys(runName(i, candidate.pass, run), 4<<10)
 					return it, 0, err
-				}, func([]byte, uint64) error {
-					count++
-					return nil
-				})
-				return count, err
+				}, func(key []byte, _ uint64) error { return visit(key) })
 			})
 		}
 		if err != nil && opt.RetryOwner != nil && ctx.Err() == nil {

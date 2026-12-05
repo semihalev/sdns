@@ -68,9 +68,9 @@ type compactManager struct {
 	tombstones         int
 	length             int
 	refreshContext     context.Context
-	feedSucceeded      bool                // under mu; a feed request has succeeded since startup
-	pendingFeedShrinks map[string]struct{} // under mu; feeds held back in this pass
-	priorFeedShrinks   map[string]struct{} // read-only snapshot of the previous pass
+	feedSucceeded      bool                              // under mu; a feed request has succeeded since startup
+	pendingFeedShrinks map[string]compactFeedFingerprint // under mu; feeds held back in this pass
+	priorFeedShrinks   map[string]compactFeedFingerprint // read-only snapshot of the previous pass
 	cancelRefresh      context.CancelFunc
 	workersDone        chan struct{}
 	admissionObserver  compactAdmissionObserver

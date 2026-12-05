@@ -73,9 +73,9 @@ the index rather than rewriting the entire base. Larger pending changes can
 cause more of the base to be folded. A failed feed keeps its current rules and
 HTTP validators; other feeds and local files can still update.
 If a feed loses more than half of its rules, sdns keeps the previous list unless
-the next pass also finds a loss of more than half. Restarting starts the
-confirmation over. With periodic refresh disabled, sdns checks again after
-one minute while a confirmation is pending.
+the next pass returns the same reduced rules. A different reduced list starts
+confirmation over, as does restarting sdns. With periodic refresh disabled,
+sdns checks again after one minute while a confirmation is pending.
 
 The [blocking rules]({{ '/docs/configuration/access-control/' | relative_url }}#blocking-names)
 still apply. Configured rules and manual API edits are separate from the feed

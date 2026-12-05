@@ -8,6 +8,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"maps"
 	"os"
@@ -603,13 +604,42 @@ func (c *compactManager) rollingOwnerCount() func(string) (int, error) {
 	}
 }
 
-func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, before, after int) error {
+// compactFeedFingerprint holds two seeded hashes of the unique keys, each
+// combined with XOR so that a delta's changed keys turn the stored rules'
+// hashes into the candidate's, and the unique key count.
+type compactFeedFingerprint struct {
+	xor1, xor2 uint64
+	count      int
+}
+
+var compactFeedSeed1, compactFeedSeed2 = maphash.MakeSeed(), maphash.MakeSeed()
+
+func (f *compactFeedFingerprint) add(key []byte) error {
+	f.xor1 ^= compactFeedMix(maphash.Bytes(compactFeedSeed1, key))
+	f.xor2 ^= compactFeedMix(maphash.Bytes(compactFeedSeed2, key))
+	f.count++
+	return nil
+}
+
+// compactFeedMix is the murmur3 finalizer. maphash can XOR the hashes of a long
+// key's blocks together, so XORing its results directly would match two lists
+// that swap blocks between keys.
+func compactFeedMix(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	return x ^ x>>33
+}
+
+func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, before int, fingerprint compactFeedFingerprint) error {
+	after := fingerprint.count
 	if before > 0 && after < before-after {
-		if _, held := c.priorFeedShrinks[id]; !held {
+		if prior, held := c.priorFeedShrinks[id]; !held || prior != fingerprint {
 			if c.pendingFeedShrinks == nil {
-				c.pendingFeedShrinks = make(map[string]struct{})
+				c.pendingFeedShrinks = make(map[string]compactFeedFingerprint)
 			}
-			c.pendingFeedShrinks[id] = struct{}{}
+			c.pendingFeedShrinks[id] = fingerprint
 			return compactFeedFailure{compactFeedError(uris, uri, fmt.Errorf(
 				"feed shrunk from %d to %d rules; waiting for confirmation", before, after))}
 		}
@@ -663,7 +693,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		// The rebuild fetches every feed again, so only its results count.
 		c.pendingFeedShrinks = nil
 		ownerCount := c.rollingOwnerCount()
-		opt.CheckOwner = func(id string, count func() (int, error)) error {
+		opt.CheckOwner = func(id string, keys func(func([]byte) error) error) error {
 			if id != feedID {
 				return nil
 			}
@@ -671,11 +701,11 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			if err != nil || before == 0 {
 				return err
 			}
-			after, err := count()
-			if err != nil {
+			var fingerprint compactFeedFingerprint
+			if err := keys(fingerprint.add); err != nil {
 				return err
 			}
-			return c.checkCompactFeedShrink(uris, feedURI, id, before, after)
+			return c.checkCompactFeedShrink(uris, feedURI, id, before, fingerprint)
 		}
 		opt.RetryOwner = func(id string, err error) io.ReadCloser {
 			if !onlyCompactFeedFailures(err) {
@@ -926,7 +956,19 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 				if err != nil {
 					return err
 				}
-				return c.checkCompactFeedShrink(b.cfg.BlockLists, uri, id, before, before-change.Removes+change.Adds)
+				after := before - change.Removes + change.Adds
+				if after >= before-after {
+					return nil
+				}
+				var fingerprint compactFeedFingerprint
+				if err := c.base.IterateOwner(c.refreshContext, id, fingerprint.add); err != nil {
+					return err
+				}
+				if err := change.Iterate(c.refreshContext, fingerprint.add); err != nil {
+					return err
+				}
+				fingerprint.count = after
+				return c.checkCompactFeedShrink(b.cfg.BlockLists, uri, id, before, fingerprint)
 			})
 			if !opened {
 				_ = body.Close()
