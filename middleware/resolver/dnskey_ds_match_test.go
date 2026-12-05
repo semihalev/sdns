@@ -257,6 +257,42 @@ func TestVerifyDNSSECRolloverDigestsOnlyTheSigningKSK(t *testing.T) {
 	}
 }
 
+// In a double-signed KSK rollover both keys sign the DNSKEY RRset and
+// the parent lists both. The first DS-matched key's signature proves
+// it, so the second key is never digested: one DS digest and one
+// signature check, as with a single KSK.
+func TestVerifyDNSSECDoubleSignedRolloverStopsAtFirstProof(t *testing.T) {
+	zone := "example.test."
+	oldKSK, oldPriv := makeZoneKeyRes(t, zone)
+	newKSK, newPriv := makeZoneKeyRes(t, zone)
+	parentDS := []dns.RR{oldKSK.ToDS(dns.SHA256), newKSK.ToDS(dns.SHA256)}
+	keys := []dns.RR{oldKSK, newKSK}
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...),
+		signRRSetRes(t, oldKSK, oldPriv, keys), signRRSetRes(t, newKSK, newPriv, keys))
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), middleware.RecursionWorkPolicy{
+		Mode:                    middleware.RecursionWorkEnforce,
+		MaxDNSKEYCandidates:     4,
+		MaxRRsetSignatureChecks: 8,
+		MaxSignatureChecks:      8,
+		MaxDSDigests:            1,
+		MaxNSEC3Hashes:          8,
+		MaxConcurrentCrypto:     1,
+	})
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, parentDS)
+	if !ok || err != nil {
+		t.Fatalf("verifyDNSSEC with one DS digest = (%v, %v), want secure", ok, err)
+	}
+	snap := ledger.Snapshot()
+	if snap.DSDigests != 1 || snap.SignatureChecks != 1 {
+		t.Fatalf("DS digests = %d, signature checks = %d, want 1 and 1", snap.DSDigests, snap.SignatureChecks)
+	}
+}
+
 // A DNSKEY response with one signature costs one signature check: the
 // RRset the DS check verified is not verified again with the full key
 // set.
