@@ -1839,7 +1839,8 @@ func (c *Cache) Set(key uint64, msg *dns.Msg) {
 		return
 	}
 
-	filtered := filterCacheableAnswer(msg)
+	// A plugin's Set skips ResponseWriter.WriteMsg: apply its class rule here.
+	filtered := filterCacheableAnswer(dropForeignClass(msg))
 	now := time.Now()
 	mt, _ := dnsutil.ClassifyResponse(filtered, now)
 	if mt == dnsutil.TypeServerFailure {

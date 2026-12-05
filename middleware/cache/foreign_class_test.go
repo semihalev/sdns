@@ -133,4 +133,9 @@ func TestForeignClassDroppedOnDirectStoreWrites(t *testing.T) {
 		t.Fatal("refresh of the current entry was not stored")
 	}
 	onlyIN(t, s, "refresh")
+
+	c := New(&config.Config{CacheSize: 1024, Expire: 300})
+	defer c.Stop()
+	c.Set(key, mixed())
+	onlyIN(t, c.store, "plugin Set")
 }
