@@ -132,6 +132,16 @@ func TestBudgetChargesRealCosts(t *testing.T) {
 			in:     planInputs{budget: 32 * gib, cpus: 32, streamEngines: 2, doq: true, sockets: 16},
 			atMost: 640 * mib,
 		},
+		{
+			name:   "128MiB with TCP, DoT, DoQ and DoH3",
+			in:     planInputs{budget: 128 * mib, cpus: 4, streamEngines: 2, doq: true, doh3: true, sockets: 4},
+			atMost: 16 * mib,
+		},
+		{
+			name:   "32GiB server with DoQ and DoH3",
+			in:     planInputs{budget: 32 * gib, cpus: 32, streamEngines: 2, doq: true, doh3: true, sockets: 16},
+			atMost: 768 * mib,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

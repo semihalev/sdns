@@ -95,7 +95,7 @@ func TestListenersServeEveryAddress(t *testing.T) {
 			return newTLSListener(twoAddrs, answer, certs, time.Second, 8, defaultResourcePlan(1))
 		}, dnsExchange("tcp-tls")},
 		{"doq", func() Listener {
-			return newDOQListener(twoAddrs, answer, certs, time.Second, defaultResourcePlanWith(1, true))
+			return newDOQListener(twoAddrs, answer, certs, time.Second, defaultResourcePlanWith(1, true, false))
 		}, func(t *testing.T, addr string) {
 			conn, err := dialDoQ(t, addr)
 			if err != nil {
@@ -109,7 +109,7 @@ func TestListenersServeEveryAddress(t *testing.T) {
 			return newDOHListener(twoAddrs, httpOK, certs, time.Second)
 		}, httpGet(&http.Transport{TLSClientConfig: insecure})},
 		{"doh3", func() Listener {
-			return newDOH3Listener(twoAddrs, httpOK, certs)
+			return newDOH3Listener(twoAddrs, httpOK, certs, defaultResourcePlanWith(1, false, true))
 		}, httpGet(&http3.Transport{TLSClientConfig: insecure})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,9 +146,11 @@ func TestListenersBindEveryAddressOrNone(t *testing.T) {
 			return newTLSListener(addrs, handler, certs, time.Second, 8, defaultResourcePlan(1))
 		}},
 		{"doh", false, func(addrs []string) Listener { return newDOHListener(addrs, httpOK, certs, time.Second) }},
-		{"doh3", true, func(addrs []string) Listener { return newDOH3Listener(addrs, httpOK, certs) }},
+		{"doh3", true, func(addrs []string) Listener {
+			return newDOH3Listener(addrs, httpOK, certs, defaultResourcePlanWith(1, false, true))
+		}},
 		{"doq", true, func(addrs []string) Listener {
-			return newDOQListener(addrs, handler, certs, time.Second, defaultResourcePlanWith(1, true))
+			return newDOQListener(addrs, handler, certs, time.Second, defaultResourcePlanWith(1, true, false))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

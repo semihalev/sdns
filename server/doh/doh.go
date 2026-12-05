@@ -69,7 +69,13 @@ func HandleWireFormat(handle func(*dns.Msg) *dns.Msg) http.HandlerFunc {
 
 		switch r.Method {
 		case http.MethodGet:
-			buf, err = base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+			param := r.URL.Query().Get("dns")
+			// The same bound as POST, checked before decoding.
+			if base64.RawURLEncoding.DecodedLen(len(param)) > maxMsgSize {
+				writeHTTPError(w, http.StatusRequestEntityTooLarge)
+				return
+			}
+			buf, err = base64.RawURLEncoding.DecodeString(param)
 			if len(buf) == 0 || err != nil {
 				writeHTTPError(w, http.StatusBadRequest)
 				return

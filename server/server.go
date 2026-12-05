@@ -91,7 +91,7 @@ func New(cfg *config.Config) *Server {
 	if len(cfg.BindTLS) > 0 {
 		engines = 2
 	}
-	plan := defaultResourcePlanWith(engines, len(cfg.BindDOQ) > 0)
+	plan := defaultResourcePlanWith(engines, len(cfg.BindDOQ) > 0, len(cfg.BindDOH) > 0)
 	plan.publish()
 
 	timeout := cfg.QueryTimeout.Duration
@@ -110,7 +110,7 @@ func New(cfg *config.Config) *Server {
 	if len(cfg.BindDOH) > 0 {
 		s.listeners = append(s.listeners,
 			newDOHListener(cfg.BindDOH, s, s, timeout),
-			newDOH3Listener(cfg.BindDOH, s, s),
+			newDOH3Listener(cfg.BindDOH, s, s, plan),
 		)
 	}
 	if len(cfg.BindDOQ) > 0 {
