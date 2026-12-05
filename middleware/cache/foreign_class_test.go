@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -85,6 +86,77 @@ func TestForeignClassRecordsAreDropped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The class filter runs on a truncated reply passed through too, and its
+// filtered copy of a request-local SERVFAIL keeps the request-local mark,
+// so the failure stays out of the shared RFC 9520 cache.
+func TestForeignClassFilterKeepsTCAndRequestLocalMark(t *testing.T) {
+	chRR := func(name string) dns.RR {
+		return &dns.A{
+			Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassCHAOS, Ttl: 300},
+			A:   net.ParseIP("198.51.100.66").To4(),
+		}
+	}
+	run := func(t *testing.T, c *Cache, qname string, next middleware.HandlerFunc) (*dns.Msg, *dns.Msg) {
+		t.Helper()
+		req := new(dns.Msg)
+		req.SetQuestion(qname, dns.TypeA)
+		w := mock.NewWriter("udp", "127.0.0.1:0")
+		chain := middleware.NewChain([]middleware.Handler{c, next})
+		chain.Reset(w, req)
+		chain.Next(context.Background())
+		if !w.Written() {
+			t.Fatal("no reply written")
+		}
+		return req, w.Msg()
+	}
+
+	t.Run("truncated", func(t *testing.T) {
+		c := New(&config.Config{CacheSize: 1024, Expire: 300})
+		defer c.Stop()
+		_, got := run(t, c, "tc.test.", func(_ context.Context, ch *middleware.Chain) {
+			resp := new(dns.Msg)
+			resp.SetReply(ch.Request.Msg())
+			resp.Truncated = true
+			resp.Answer = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: "tc.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+					A:   net.ParseIP("192.0.2.1").To4(),
+				},
+				chRR("tc.test."),
+			}
+			resp.Ns = []dns.RR{chRR("tc.test.")}
+			_ = ch.Writer.WriteMsg(resp)
+			ch.Cancel()
+		})
+		if !got.Truncated {
+			t.Fatal("TC bit lost")
+		}
+		if len(got.Answer) != 1 || got.Answer[0].Header().Class != dns.ClassINET || len(got.Ns) != 0 {
+			t.Fatalf("truncated reply kept a CH record: answer %v, authority %v", got.Answer, got.Ns)
+		}
+	})
+
+	t.Run("request-local SERVFAIL", func(t *testing.T) {
+		c := New(&config.Config{CacheSize: 1024, Expire: 300})
+		defer c.Stop()
+		req, got := run(t, c, "local.test.", func(ctx context.Context, ch *middleware.Chain) {
+			resp := new(dns.Msg)
+			resp.SetRcode(ch.Request.Msg(), dns.RcodeServerFailure)
+			resp.Ns = []dns.RR{chRR("local.test.")}
+			markCtx, _ := middleware.EnsureResolutionAttemptGuard(ctx)
+			middleware.MarkRequestLocalFailureResponse(markCtx, resp, middleware.ErrResolutionAttemptLimit)
+			_ = ch.Writer.WriteMsg(resp)
+			ch.Cancel()
+		})
+		if got.Rcode != dns.RcodeServerFailure || len(got.Ns) != 0 {
+			t.Fatalf("reply rcode %d authority %v, want SERVFAIL without the CH record", got.Rcode, got.Ns)
+		}
+		if hit, cached := c.store.LookupFailure(req, netip.Prefix{}); cached {
+			t.Fatalf("a request-local failure entered the shared cache: %#v", hit)
+		}
+	})
 }
 
 // A prefetch refresh and the resolver's own store write reach the Store

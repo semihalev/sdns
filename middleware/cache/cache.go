@@ -1977,6 +1977,22 @@ type ResponseWriter struct {
 
 // (*ResponseWriter).WriteMsg writeMsg implements the ResponseWriter interface.
 func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Before anything reads the records, a truncated reply passed through
+	// included: a CNAME of another class must not be chased, nor a record
+	// of another class stored under this key or sent to the client. The
+	// copy keeps a request-local failure mark the original carried.
+	if filtered := dropForeignClass(res); filtered != res {
+		if err := middleware.RequestLocalFailureForResponse(ctx, res); err != nil {
+			middleware.MarkRequestLocalFailureResponse(ctx, filtered, err)
+		}
+		res = filtered
+	}
+
 	if res.Truncated || len(res.Question) == 0 {
 		return w.ResponseWriter.WriteMsg(res)
 	}
@@ -1988,15 +2004,6 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 		(q.Qclass == dns.ClassCHAOS && q.Qtype == dns.TypeNULL) {
 		return w.ResponseWriter.WriteMsg(res)
 	}
-
-	ctx := w.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	// Before anything reads the records: a CNAME of another class must not
-	// be chased, nor a record of another class stored under this key.
-	res = dropForeignClass(res)
 
 	// Resolution failures live in the dedicated RFC 9520 cache. They bypass
 	// ordinary CacheEntry handling entirely: no CNAME chase, no prefetch, no
@@ -2531,13 +2538,18 @@ func (c *Cache) additionalAnswer(ctx context.Context, msg *dns.Msg) (out *dns.Ms
 			if opt := msg.IsEdns0(); opt != nil {
 				do = opt.Do()
 			}
-			return dnsutil.SetRcodeWithEDE(
+			out := dnsutil.SetRcodeWithEDE(
 				msg,
 				dns.RcodeServerFailure,
 				do,
 				edeCode,
 				edeText,
 			)
+			// In shadow mode the ledger holds no enforcement error, so only
+			// this mark keeps one request's budget out of the shared cache.
+			markCtx, _ := middleware.EnsureResolutionAttemptGuard(ctx)
+			middleware.MarkRequestLocalFailureResponse(markCtx, out, err)
+			return out
 		}
 		if errors.Is(err, middleware.ErrResolutionAttemptLimit) {
 			edeCode, edeText := dnsutil.ErrorToEDE(err)
