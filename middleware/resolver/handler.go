@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -52,8 +53,11 @@ const contextKeyNSList contextKey = 1 << 16
 // (legitimate DNAME chains are nearly always length 1).
 const maxDnameDepth = 10
 
-// debugns is initialized once at startup.
-var debugns = debugenv.DebugNS()
+// debugns is initialized once at startup. It is atomic for the tests that
+// turn it on while lookups left running by earlier tests read it.
+var debugns atomic.Bool
+
+func init() { debugns.Store(debugenv.DebugNS()) }
 
 // New returns a new Handler.
 func New(cfg *config.Config) *DNSHandler {
@@ -441,7 +445,7 @@ func isDeclined(qtype, qclass uint16) bool {
 // isDebugNSStats reports whether a question asks for the debug nameserver
 // stats, CHAOS HINFO with SDNS_DEBUGNS set.
 func isDebugNSStats(qtype, qclass uint16) bool {
-	return debugns && qclass == dns.ClassCHAOS && qtype == dns.TypeHINFO
+	return debugns.Load() && qclass == dns.ClassCHAOS && qtype == dns.TypeHINFO
 }
 
 // declinedQtype is declined's answer for an IN question of a declined type.

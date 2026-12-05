@@ -217,7 +217,8 @@ func Test_HandlerHINFO(t *testing.T) {
 	m.SetQuestion(".", dns.TypeHINFO)
 	m.Question[0].Qclass = dns.ClassCHAOS
 
-	debugns = true
+	was := debugns.Swap(true)
+	t.Cleanup(func() { debugns.Store(was) })
 	resp := handler.handle(ctx, m)
 
 	if !reflect.DeepEqual(true, len(resp.Ns) > 0) {
