@@ -23,31 +23,55 @@ type doh3Listener struct {
 	handler http.Handler
 	certs   certProvider
 	// maxConns is the plan's bound on connections held at once, and
-	// conns the number held now.
+	// conns the number held now. jobs holds a slot for each request
+	// being served.
 	maxConns int64
 	conns    atomic.Int64
+	jobs     chan struct{}
 
 	mu      sync.Mutex
 	srv     *http3.Server
 	pcs     []net.PacketConn
+	trs     []*quic.Transport
+	lns     []*quic.EarlyListener
 	serving atomic.Bool
 }
 
 func newDOH3Listener(addrs []string, h http.Handler, certs certProvider, plan resourcePlan) *doh3Listener {
-	return &doh3Listener{addrs: addrs, handler: h, certs: certs, maxConns: int64(max(plan.doh3Conns, 1))}
+	d := &doh3Listener{addrs: addrs, certs: certs, maxConns: int64(max(plan.doh3Conns, 1)), jobs: make(chan struct{}, max(plan.doh3Jobs, 1))}
+	d.handler = d.limit(h)
+	return d
 }
 
-// admit counts a connection in for as long as it lives, or closes it
-// with H3_EXCESSIVE_LOAD when the listener already holds its bound: a
-// client holding connections open must not grow memory without limit.
-func (d *doh3Listener) admit(ctx context.Context, conn *quic.Conn) context.Context {
+var errDoH3Busy = errors.New("doh3: connection bound reached")
+
+// admit counts a connection in from its first packet for as long as it
+// lives, handshake included, or refuses it when the listener already
+// holds its bound: a client opening connections must not grow memory
+// without limit.
+func (d *doh3Listener) admit(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
 	if d.conns.Add(1) > d.maxConns {
 		d.conns.Add(-1)
-		_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeExcessiveLoad), "")
-		return ctx
+		return ctx, errDoH3Busy
 	}
-	context.AfterFunc(conn.Context(), func() { d.conns.Add(-1) })
-	return ctx
+	// ctx ends when the connection closes or its handshake fails.
+	context.AfterFunc(ctx, func() { d.conns.Add(-1) })
+	return ctx, nil
+}
+
+// limit serves a request only while a job slot is free, and answers 503
+// at once otherwise, before the request's body is read: the plan prices
+// each slot, not each of the streams every connection may open.
+func (d *doh3Listener) limit(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case d.jobs <- struct{}{}:
+			defer func() { <-d.jobs }()
+			h.ServeHTTP(w, r)
+		default:
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		}
+	})
 }
 
 func (d *doh3Listener) Proto() string  { return "doh3" }
@@ -73,36 +97,61 @@ func (d *doh3Listener) Bind(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	quicConfig := &quic.Config{
+		Allow0RTT: true,
+		// Cap per-connection streams so a single client can't
+		// monopolise the server by opening every stream the
+		// default (100) allows and parking them. DoH3 is a
+		// request/response protocol, 32 concurrent queries per
+		// connection is plenty for any real client and leaves
+		// ample headroom for normal pipelining.
+		MaxIncomingStreams:    32,
+		MaxIncomingUniStreams: 8,
+		// 5m idle covers keep-alive patterns for real DoH3
+		// clients (Firefox, Chrome) without letting dead
+		// connections squat indefinitely.
+		MaxIdleTimeout: 5 * time.Minute,
+		// Fixed windows, priced in the plan: what a client can make the
+		// server buffer unread stays one request's worth per connection.
+		InitialStreamReceiveWindow:     doh3StreamWindow,
+		MaxStreamReceiveWindow:         doh3StreamWindow,
+		InitialConnectionReceiveWindow: doh3ConnWindow,
+		MaxConnectionReceiveWindow:     doh3ConnWindow,
+	}
+	// A transport of our own per socket, so admit sees a connection
+	// before its handshake, not once HTTP/3 accepts it. The session
+	// ticket keys live only as long as the process, so a 0-RTT ticket
+	// never meets settings other than the ones that issued it.
+	h3TLS := http3.ConfigureTLSConfig(tlsConfig)
+	for _, pc := range pcs {
+		tr := &quic.Transport{Conn: pc, ConnContext: d.admit}
+		ln, err := tr.ListenEarly(h3TLS, quicConfig)
+		if err != nil {
+			for _, tr := range d.trs {
+				_ = tr.Close()
+			}
+			for _, pc := range pcs {
+				_ = pc.Close()
+			}
+			d.trs, d.lns = nil, nil
+			return err
+		}
+		d.trs = append(d.trs, tr)
+		d.lns = append(d.lns, ln)
+	}
 	d.pcs = pcs
 	d.srv = &http3.Server{
-		Handler:     d.handler,
-		TLSConfig:   tlsConfig,
-		ConnContext: d.admit,
+		Handler: d.handler,
 		// The same 16 KiB as DoH over TCP: the default 1 MiB lets a GET
 		// carry a query string far past any DNS message.
 		MaxHeaderBytes: 16 << 10,
-		QUICConfig: &quic.Config{
-			Allow0RTT: true,
-			// Cap per-connection streams so a single client can't
-			// monopolise the server by opening every stream the
-			// default (100) allows and parking them. DoH3 is a
-			// request/response protocol, 32 concurrent queries per
-			// connection is plenty for any real client and leaves
-			// ample headroom for normal pipelining.
-			MaxIncomingStreams:    32,
-			MaxIncomingUniStreams: 8,
-			// 5m idle covers keep-alive patterns for real DoH3
-			// clients (Firefox, Chrome) without letting dead
-			// connections squat indefinitely.
-			MaxIdleTimeout: 5 * time.Minute,
-		},
 	}
 	return nil
 }
 
 func (d *doh3Listener) Serve(_ context.Context) error {
 	d.mu.Lock()
-	srv, pcs := d.srv, d.pcs
+	srv, lns := d.srv, d.lns
 	d.mu.Unlock()
 	if srv == nil {
 		return errListenerNotBound
@@ -111,12 +160,12 @@ func (d *doh3Listener) Serve(_ context.Context) error {
 	zlog.Info("DNS server listening", "net", "doh-h3", "addr", d.Addr())
 	d.serving.Store(true)
 	defer d.serving.Store(false)
-	errs := make(chan error, len(pcs))
-	for _, pc := range pcs {
-		go func() { errs <- srv.Serve(pc) }()
+	errs := make(chan error, len(lns))
+	for _, ln := range lns {
+		go func() { errs <- srv.ServeListener(ln) }()
 	}
 	var serveErr error
-	for range pcs {
+	for range lns {
 		err := <-errs
 		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, quic.ErrServerClosed) {
 			serveErr = errors.Join(serveErr, err)
@@ -129,6 +178,7 @@ func (d *doh3Listener) Shutdown(ctx context.Context) error {
 	d.mu.Lock()
 	srv := d.srv
 	pcs := d.pcs
+	trs := d.trs
 	d.mu.Unlock()
 	if srv == nil {
 		return nil
@@ -144,11 +194,14 @@ func (d *doh3Listener) Shutdown(ctx context.Context) error {
 	if err != nil {
 		_ = srv.Close()
 	}
-	// http3.Server.Shutdown / Close stop accepting new streams but do
-	// not close the caller-provided PacketConn (verified against
-	// quic-go v0.59 http3/server.go and server.go). Close the socket
-	// ourselves so the UDP port is actually released and graceful
-	// restart / repeated start-stop cycles don't leak the bind.
+	// http3.Server.Shutdown / Close stop accepting but close neither a
+	// listener handed to ServeListener nor the socket under it. Close
+	// the transports, then the sockets, so the UDP port is actually
+	// released and graceful restart / repeated start-stop cycles don't
+	// leak the bind.
+	for _, tr := range trs {
+		_ = tr.Close()
+	}
 	for _, pc := range pcs {
 		if cerr := pc.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) && err == nil {
 			err = cerr

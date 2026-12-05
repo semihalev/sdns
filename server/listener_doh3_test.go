@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -11,9 +14,117 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
+func refused(err error) bool {
+	var transportErr *quic.TransportError
+	return errors.As(err, &transportErr) && transportErr.ErrorCode == quic.ConnectionRefused
+}
+
+// firstInitial is the first datagram a QUIC client sends, its ClientHello
+// made too long for one packet, so the datagram alone never lets a
+// server finish reading it.
+func firstInitial(t *testing.T) []byte {
+	t.Helper()
+	sink, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer sink.Close()
+
+	protos := []string{http3.NextProtoH3}
+	for i := range 16 {
+		protos = append(protos, fmt.Sprintf("%0100d", i))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, _ = quic.DialAddr(ctx, sink.LocalAddr().String(), &tls.Config{NextProtos: protos}, nil) //nolint:gosec // never completes
+	}()
+
+	buf := make([]byte, 2048)
+	_ = sink.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, _, err := sink.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("no Initial from the client: %v", err)
+	}
+	return buf[:n]
+}
+
+// A connection counts from its first packet, so one whose ClientHello
+// never finishes arriving takes a place too, for as long as the server
+// keeps its handshake state.
+func TestDoH3ConnectionCapCountsHandshakes(t *testing.T) {
+	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
+	httpOK := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	d := newDOH3Listener([]string{"127.0.0.1:0"}, httpOK, certs, resourcePlan{doh3Conns: 1})
+	addr := serveListener(t, d)[0]
+
+	half, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer half.Close()
+	if _, err := half.Write(firstInitial(t)); err != nil {
+		t.Fatalf("send Initial: %v", err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); d.conns.Load() != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a connection whose ClientHello is half sent was not counted")
+		}
+	}
+
+	insecure := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // loopback test server
+	rt := &http3.Transport{TLSClientConfig: insecure}
+	defer rt.Close()
+	_, err = (&http.Client{Transport: rt, Timeout: 3 * time.Second}).Get("https://" + addr + "/")
+	if !refused(err) {
+		t.Fatalf("a connection beside a half handshake: got %v, want CONNECTION_REFUSED", err)
+	}
+}
+
+// Requests beyond the plan's jobs are answered 503 at once instead of
+// being held, whatever the connection's stream limit allows.
+func TestDoH3RequestCap(t *testing.T) {
+	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	blocking := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		entered <- struct{}{}
+		<-release
+	})
+	addr := serveListener(t, newDOH3Listener([]string{"127.0.0.1:0"}, blocking, certs, resourcePlan{doh3Conns: 4, doh3Jobs: 1}))[0]
+
+	insecure := &tls.Config{InsecureSkipVerify: true} //nolint:gosec // loopback test server
+	rt := &http3.Transport{TLSClientConfig: insecure}
+	defer rt.Close()
+	c := &http.Client{Transport: rt, Timeout: 3 * time.Second}
+
+	first := make(chan error, 1)
+	go func() {
+		resp, err := c.Get("https://" + addr + "/")
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		first <- err
+	}()
+	<-entered
+
+	resp, err := c.Get("https://" + addr + "/")
+	if err != nil {
+		t.Fatalf("second request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("second request: status %d, want 503", resp.StatusCode)
+	}
+
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+}
+
 // GHSA-mx7p-r4hr-m2jx: the DoH3 listener holds at most the plan's
-// connections. One past the bound is closed with H3_EXCESSIVE_LOAD, and
-// a connection that closes gives its place back.
+// connections. One past the bound is refused, and a connection that
+// closes gives its place back.
 func TestDoH3ConnectionCap(t *testing.T) {
 	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
 	httpOK := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
@@ -37,16 +148,8 @@ func TestDoH3ConnectionCap(t *testing.T) {
 
 	second := &http3.Transport{TLSClientConfig: insecure}
 	defer second.Close()
-	// Closed before the handshake is confirmed, the code travels as the
-	// transport's APPLICATION_ERROR (RFC 9000 §10.2.3); after, as itself.
-	err := get(second)
-	var appErr *quic.ApplicationError
-	var transportErr *quic.TransportError
-	switch {
-	case errors.As(err, &appErr) && appErr.ErrorCode == quic.ApplicationErrorCode(http3.ErrCodeExcessiveLoad):
-	case errors.As(err, &transportErr) && transportErr.ErrorCode == quic.ApplicationErrorErrorCode:
-	default:
-		t.Fatalf("second connection: got %v, want it closed with H3_EXCESSIVE_LOAD", err)
+	if err := get(second); !refused(err) {
+		t.Fatalf("second connection: got %v, want CONNECTION_REFUSED", err)
 	}
 
 	_ = first.Close()
