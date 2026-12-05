@@ -147,9 +147,11 @@ func TestListenerShutdownBeforeServeReleasesSocket(t *testing.T) {
 			return newTLSListener(addrs, handler, certs, time.Second, 0, defaultResourcePlan(1))
 		}},
 		{"doh", func(addrs []string) Listener { return newDOHListener(addrs, httpHandler, certs, time.Second) }},
-		{"doh3", func(addrs []string) Listener { return newDOH3Listener(addrs, httpHandler, certs) }},
+		{"doh3", func(addrs []string) Listener {
+			return newDOH3Listener(addrs, httpHandler, certs, defaultResourcePlanWith(1, false, true))
+		}},
 		{"doq", func(addrs []string) Listener {
-			return newDOQListener(addrs, handler, certs, time.Second, defaultResourcePlanWith(1, true))
+			return newDOQListener(addrs, handler, certs, time.Second, defaultResourcePlanWith(1, true, false))
 		}},
 	}
 

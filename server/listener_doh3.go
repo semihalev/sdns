@@ -22,6 +22,10 @@ type doh3Listener struct {
 	addrs   []string
 	handler http.Handler
 	certs   certProvider
+	// maxConns is the plan's bound on connections held at once, and
+	// conns the number held now.
+	maxConns int64
+	conns    atomic.Int64
 
 	mu      sync.Mutex
 	srv     *http3.Server
@@ -29,8 +33,21 @@ type doh3Listener struct {
 	serving atomic.Bool
 }
 
-func newDOH3Listener(addrs []string, h http.Handler, certs certProvider) *doh3Listener {
-	return &doh3Listener{addrs: addrs, handler: h, certs: certs}
+func newDOH3Listener(addrs []string, h http.Handler, certs certProvider, plan resourcePlan) *doh3Listener {
+	return &doh3Listener{addrs: addrs, handler: h, certs: certs, maxConns: int64(max(plan.doh3Conns, 1))}
+}
+
+// admit counts a connection in for as long as it lives, or closes it
+// with H3_EXCESSIVE_LOAD when the listener already holds its bound: a
+// client holding connections open must not grow memory without limit.
+func (d *doh3Listener) admit(ctx context.Context, conn *quic.Conn) context.Context {
+	if d.conns.Add(1) > d.maxConns {
+		d.conns.Add(-1)
+		_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeExcessiveLoad), "")
+		return ctx
+	}
+	context.AfterFunc(conn.Context(), func() { d.conns.Add(-1) })
+	return ctx
 }
 
 func (d *doh3Listener) Proto() string  { return "doh3" }
@@ -58,8 +75,12 @@ func (d *doh3Listener) Bind(ctx context.Context) error {
 	}
 	d.pcs = pcs
 	d.srv = &http3.Server{
-		Handler:   d.handler,
-		TLSConfig: tlsConfig,
+		Handler:     d.handler,
+		TLSConfig:   tlsConfig,
+		ConnContext: d.admit,
+		// The same 16 KiB as DoH over TCP: the default 1 MiB lets a GET
+		// carry a query string far past any DNS message.
+		MaxHeaderBytes: 16 << 10,
 		QUICConfig: &quic.Config{
 			Allow0RTT: true,
 			// Cap per-connection streams so a single client can't

@@ -2960,9 +2960,10 @@ func (r *Resolver) isZoneSecure(ctx context.Context, qname string, parentDS []dn
 // zone missing its RRSIGs and bogused out (SERVFAIL).
 //
 // It walks each zone-cut candidate from just below `zone` toward qname.
-// At a cut with a usable, validated DS it descends (secure). At the first
-// cut with no DS it returns true ONLY when a signed NSEC/NSEC3 proves an
-// insecure delegation (NS bit, no DS, no SOA), exactly
+// At a cut with a usable, validated DS it descends (secure). A candidate
+// the signer proves is no cut (an empty non-terminal, or a name without
+// NS) is stepped over. At the first cut with no DS it returns true ONLY
+// when a signed NSEC/NSEC3 proves an insecure delegation (NS bit, no DS, no SOA), exactly
 // dnssec.VerifyDelegation. A name that merely lacks a DS without that
 // delegation proof (an attacker stripping signatures off ordinary data in
 // the signed parent) yields false and stays bogus, so this can never be
@@ -2986,6 +2987,12 @@ func (r *Resolver) provenInsecureDelegation(ctx context.Context, zone, qname str
 		candidate := qname[prev:]
 
 		dsset, insecure, err := r.authenticatedDelegationDS(ctx, curSigner, candidate, curDS)
+		if errors.Is(err, dnssec.ErrNSECNSMissing) {
+			// The signer proves candidate is a name of its own zone and
+			// no cut (an empty non-terminal, or a name without NS): the
+			// cut, if any, lies deeper, still under the same signer.
+			continue
+		}
 		if err != nil {
 			return false
 		}
@@ -3768,7 +3775,7 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 		return false, fmt.Errorf("DS RR set empty")
 	}
 
-	unsupportedOnly, err := dnssec.VerifyDSWithWork(keys, parentdsRR, r.dnssecWork(ctx))
+	dsKeys, unsupportedOnly, err := dnssec.MatchDSWithWork(keys, parentdsRR, r.dnssecWork(ctx))
 	if err != nil {
 		zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "error", err.Error(), "unsupported only", unsupportedOnly)
 		if unsupportedOnly {
@@ -3780,7 +3787,16 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 		return
 	}
 
-	if ok, err = dnssec.VerifyRRSIGWithWork(signer, keys, resp, r.dnssecWork(ctx)); err != nil {
+	// The DNSKEY RRset itself is authenticated only by a key the parent
+	// DS points at (RFC 4035 §5.2); any other key in it is trusted once
+	// that RRset is. Answers below take the keys msg came with: that
+	// DNSKEY response was validated through this same branch.
+	signingKeys := keys
+	if msg == resp {
+		signingKeys = dsKeys
+	}
+
+	if ok, err = dnssec.VerifyRRSIGWithWork(signer, signingKeys, resp, r.dnssecWork(ctx)); err != nil {
 		return
 	}
 

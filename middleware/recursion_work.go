@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -269,6 +270,29 @@ func (l *RecursionWorkLedger) debit(kind RecursionWorkKind, latchRejection bool)
 			return nil
 		}
 	}
+}
+
+// shadowQueryerCeilingFactor sets the one limit shadow mode enforces: an
+// internal query dispatched through a Queryer (CNAME chase, glue-less NS
+// addresses, DNAME target) is refused once the request tree has made more
+// than this many times MaxInternalQueries. These re-entry paths are where a
+// hostile zone turns one client query into an endless CNAME chain or a
+// glue-less NS tree, so they stay bounded while the budgets themselves
+// are only observed. The factor keeps legitimate deep lookups clear of it.
+const shadowQueryerCeilingFactor = 4
+
+// shadowQueryerCeiling reports whether a shadow-mode tree has passed the
+// Queryer ceiling. It runs after the internal query was debited, and does
+// not latch: the refused lookup fails on its own, as a failed lookup would.
+func (l *RecursionWorkLedger) shadowQueryerCeiling() error {
+	if !l.isLive() || l.policy.Mode != RecursionWorkShadow {
+		return nil
+	}
+	ceiling := uint64(l.policy.MaxInternalQueries) * shadowQueryerCeilingFactor
+	if uint64(l.internal.Load()) <= ceiling {
+		return nil
+	}
+	return &RecursionWorkLimitError{Kind: RecursionWorkInternalQuery, Limit: uint32(min(ceiling, math.MaxUint32))}
 }
 
 // CheckLocal checks a per-validation-object limit before the next item is

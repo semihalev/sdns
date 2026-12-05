@@ -167,7 +167,9 @@ type Config struct {
 
 	// RecursionFirewall bounds aggregate work across one recursive
 	// request tree. Shadow mode records limit crossings without
-	// changing responses; enforce mode terminates over-budget work.
+	// changing responses, apart from a hard ceiling of four times
+	// max_internal_queries on Queryer lookups; enforce mode
+	// terminates over-budget work.
 	RecursionFirewall RecursionFirewallConfig `toml:"recursion_firewall"`
 
 	// DDR advertises the encrypted listeners to clients that ask the
@@ -1491,7 +1493,10 @@ min_scope_v6 = 56
 # "off" disables accounting, "shadow" records would-be limit
 # crossings without changing replies, and "enforce" terminates
 # over-budget recursion with SERVFAIL. Shadow is the rollout-safe
-# default for existing installations.
+# default for existing installations. Shadow still refuses CNAME
+# chase, glue-less NS and DNAME target lookups once one request has
+# made four times max_internal_queries, so a hostile zone cannot
+# chain them without end.
 mode = "shadow"
 
 # Maximum outbound transport attempts in one request tree. Retries
