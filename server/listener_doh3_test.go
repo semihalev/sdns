@@ -309,6 +309,38 @@ func TestDoH3ShutdownRefusesNewConnections(t *testing.T) {
 	}
 }
 
+// A request stream that never sends its headers is reset once the header
+// timeout passes, instead of being held while the connection lives.
+func TestDoH3StalledHeadersAreReset(t *testing.T) {
+	certs := &fakeCerts{cfg: minimalTLSConfig(t)}
+	httpOK := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	d := newDOH3Listener([]string{"127.0.0.1:0"}, httpOK, certs, resourcePlan{doh3Conns: 1})
+	d.headerTimeout = 100 * time.Millisecond
+	addr := serveListener(t, d)[0]
+
+	h3 := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{http3.NextProtoH3}} //nolint:gosec // loopback test server
+	conn, err := quic.DialAddr(context.Background(), addr, h3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	str, err := conn.OpenStreamSync(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The start of a HEADERS frame (type 0x01, 16 bytes long) and none
+	// of its body: the server takes the stream and waits for the rest.
+	if _, err := str.Write([]byte{0x01, 0x10}); err != nil {
+		t.Fatal(err)
+	}
+	_ = str.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = str.Read(make([]byte, 1))
+	var streamErr *quic.StreamError
+	if !errors.As(err, &streamErr) {
+		t.Fatalf("a stream without headers read %v, want it reset", err)
+	}
+}
+
 // GHSA-mx7p-r4hr-m2jx: the DoH3 listener holds at most the plan's
 // connections. One past the bound is refused, and a connection that
 // closes gives its place back.
