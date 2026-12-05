@@ -2440,8 +2440,11 @@ func (r *Resolver) exchange(ctx context.Context, rs *resolveState, interrupts *I
 		}
 	}
 
-	// Add EDNS-Keepalive option if using TCP pooling
-	if proto == "tcp" && r.tcpPool != nil && r.cfg.TCPKeepalive && (isRoot || isTLD) {
+	// Add EDNS-Keepalive option if using TCP pooling. Only to a query that
+	// already speaks EDNS: one without an OPT is the retry after a FORMERR,
+	// and adding the OPT back sends the authority the query it refused,
+	// again and again until the deadline.
+	if proto == "tcp" && r.tcpPool != nil && r.cfg.TCPKeepalive && (isRoot || isTLD) && req.IsEdns0() != nil {
 		// The attempt shares the leader's OPT; the keepalive append below
 		// is the one OPT write on this path, so it pays for a private OPT
 		// here, on the rare TCP leg.

@@ -197,6 +197,7 @@ func TestResolverTCPPoolWithEDNSKeepalive(t *testing.T) {
 	// Make query
 	req := new(dns.Msg)
 	req.SetQuestion(".", dns.TypeNS)
+	req.SetEdns0(4096, true) // as every resolver query does
 
 	resp, err := r.exchange(context.Background(), &resolveState{requestID: req.Id}, nil, "tcp", req, authServer, 0)
 	if err != nil {

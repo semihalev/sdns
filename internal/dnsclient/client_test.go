@@ -221,6 +221,28 @@ func TestClientExchange_QuestionMismatch(t *testing.T) {
 	}
 }
 
+// The bare FORMERR (*Conn).Exchange accepts is for the resolver's retry
+// without EDNS. A Client caller has no such retry, so it must not get a
+// reply with no question back as an answer.
+func TestClientExchange_BareFormErrIsMismatch(t *testing.T) {
+	addr, stop := startServer(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.Id = r.Id
+		m.Response = true
+		m.Rcode = dns.RcodeFormatError
+		_ = w.WriteMsg(m)
+	})
+	defer stop()
+
+	req := newReq()
+	req.SetEdns0(1232, false)
+	c := &Client{Proto: "udp", Timeout: 2 * time.Second}
+	resp, _, err := c.Exchange(context.Background(), req, addr)
+	if !errors.Is(err, ErrQuestion) {
+		t.Fatalf("expected ErrQuestion, got %v (resp %v)", err, resp)
+	}
+}
+
 func TestClientExchange_TruncationFallsBackToTCP(t *testing.T) {
 	// UDP server sets TC; TCP server returns the full answer. A correct
 	// client must retry over TCP and surface the TCP answer.
