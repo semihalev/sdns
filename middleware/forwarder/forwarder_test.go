@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -219,6 +220,66 @@ func startMismatchedQuestionServer(t *testing.T) (addr string, stop func()) {
 	s := &dns.Server{Net: "udp", Handler: mux, PacketConn: pc}
 	go func() { _ = s.ActivateAndServe() }()
 	return pc.LocalAddr().String(), func() { _ = s.Shutdown() }
+}
+
+// TestForwarderUpstreamIDIsNotTheClients pins that the client's transaction
+// ID never reaches a plaintext upstream: a client choosing it would leave an
+// off-path spoofer only the source port to guess (RFC 5452 §9.2). The client
+// still gets its own ID back.
+func TestForwarderUpstreamIDIsNotTheClients(t *testing.T) {
+	const clientID = 0x4a2b
+	var seen []uint16
+	var mu sync.Mutex
+
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
+		mu.Lock()
+		seen = append(seen, r.Id)
+		mu.Unlock()
+		m := new(dns.Msg)
+		m.SetReply(r)
+		_ = w.WriteMsg(m)
+	})
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	s := &dns.Server{Net: "udp", Handler: mux, PacketConn: pc}
+	go func() { _ = s.ActivateAndServe() }()
+	defer func() { _ = s.Shutdown() }()
+
+	f := &Forwarder{servers: []*server{{Addr: pc.LocalAddr().String(), Proto: "udp"}}}
+
+	// One query gives a 1 in 65536 chance of drawing the client's ID by
+	// luck; several make a false failure impossible in practice.
+	for range 8 {
+		ch := middleware.NewChain([]middleware.Handler{f})
+		mw := mock.NewWriter("udp", "127.0.0.1:0")
+		req := new(dns.Msg)
+		req.SetQuestion("example.com.", dns.TypeA)
+		req.Id = clientID
+		ch.Reset(mw, req)
+		ch.Next(context.Background())
+
+		if !mw.Written() {
+			t.Fatal("no reply written")
+		}
+		if got := mw.Msg().Id; got != clientID {
+			t.Fatalf("reply ID = %#x, want the client's %#x", got, clientID)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("the upstream was never asked")
+	}
+	for _, id := range seen {
+		if id != clientID {
+			return
+		}
+	}
+	t.Fatalf("every upstream query carried the client's ID %#x", clientID)
 }
 
 func Test_Forwarder_RejectsMismatchedQuestion(t *testing.T) {
