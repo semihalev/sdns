@@ -1839,7 +1839,8 @@ func (c *Cache) Set(key uint64, msg *dns.Msg) {
 		return
 	}
 
-	filtered := filterCacheableAnswer(msg)
+	// A plugin's Set skips ResponseWriter.WriteMsg: apply its class rule here.
+	filtered := filterCacheableAnswer(dropForeignClass(msg))
 	now := time.Now()
 	mt, _ := dnsutil.ClassifyResponse(filtered, now)
 	if mt == dnsutil.TypeServerFailure {
@@ -1976,6 +1977,26 @@ type ResponseWriter struct {
 
 // (*ResponseWriter).WriteMsg writeMsg implements the ResponseWriter interface.
 func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Before anything reads the records, a truncated reply passed through
+	// included: a CNAME of another class must not be chased, nor a record
+	// of another class stored under this key or sent to the client. The
+	// copy keeps the request-local failure and validation failure marks
+	// the original carried.
+	if filtered := dropForeignClass(res); filtered != res {
+		if err := middleware.RequestLocalFailureForResponse(ctx, res); err != nil {
+			middleware.MarkRequestLocalFailureResponse(ctx, filtered, err)
+		}
+		if middleware.IsValidationFailureResponse(ctx, res) {
+			middleware.MarkValidationFailureResponse(ctx, filtered)
+		}
+		res = filtered
+	}
+
 	if res.Truncated || len(res.Question) == 0 {
 		return w.ResponseWriter.WriteMsg(res)
 	}
@@ -1986,11 +2007,6 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 	if (debugns && q.Qclass == dns.ClassCHAOS && q.Qtype == dns.TypeHINFO) ||
 		(q.Qclass == dns.ClassCHAOS && q.Qtype == dns.TypeNULL) {
 		return w.ResponseWriter.WriteMsg(res)
-	}
-
-	ctx := w.ctx
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	// Resolution failures live in the dedicated RFC 9520 cache. They bypass
@@ -2342,6 +2358,46 @@ func filterCacheableAnswer(res *dns.Msg) *dns.Msg {
 	return &filtered
 }
 
+// dropForeignClass removes the answer and authority records whose class is
+// not the question's. An upstream has no business sending them, and kept
+// they would be served, cached under the question's key, and, a CNAME,
+// followed. The additional section is left alone: the OPT record's class
+// is the UDP payload size. The common shape, nothing to drop, passes
+// through untouched.
+func dropForeignClass(res *dns.Msg) *dns.Msg {
+	if len(res.Question) == 0 {
+		return res
+	}
+	qclass := res.Question[0].Qclass
+	if qclass == dns.ClassANY {
+		return res
+	}
+	foreign := func(rrs []dns.RR) bool {
+		for _, rr := range rrs {
+			if rr.Header().Class != qclass {
+				return true
+			}
+		}
+		return false
+	}
+	if !foreign(res.Answer) && !foreign(res.Ns) {
+		return res
+	}
+	keep := func(rrs []dns.RR) []dns.RR {
+		out := make([]dns.RR, 0, len(rrs))
+		for _, rr := range rrs {
+			if rr.Header().Class == qclass {
+				out = append(out, rr)
+			}
+		}
+		return out
+	}
+	filtered := *res
+	filtered.Answer = keep(res.Answer)
+	filtered.Ns = keep(res.Ns)
+	return &filtered
+}
+
 // messagePool reduces allocations by reusing dns.Msg structs.
 var messagePool = sync.Pool{
 	New: func() any {
@@ -2486,13 +2542,18 @@ func (c *Cache) additionalAnswer(ctx context.Context, msg *dns.Msg) (out *dns.Ms
 			if opt := msg.IsEdns0(); opt != nil {
 				do = opt.Do()
 			}
-			return dnsutil.SetRcodeWithEDE(
+			out := dnsutil.SetRcodeWithEDE(
 				msg,
 				dns.RcodeServerFailure,
 				do,
 				edeCode,
 				edeText,
 			)
+			// In shadow mode the ledger holds no enforcement error, so only
+			// this mark keeps one request's budget out of the shared cache.
+			markCtx, _ := middleware.EnsureResolutionAttemptGuard(ctx)
+			middleware.MarkRequestLocalFailureResponse(markCtx, out, err)
+			return out
 		}
 		if errors.Is(err, middleware.ErrResolutionAttemptLimit) {
 			edeCode, edeText := dnsutil.ErrorToEDE(err)

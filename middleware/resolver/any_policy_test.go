@@ -191,9 +191,8 @@ func TestOnlyClassINIsResolved(t *testing.T) {
 		t.Fatalf("a question outside class IN reached the authority %d times", n)
 	}
 
-	was := debugns
-	t.Cleanup(func() { debugns = was })
-	debugns = true
+	was := debugns.Swap(true)
+	t.Cleanup(func() { debugns.Store(was) })
 	if isDeclined(dns.TypeHINFO, dns.ClassCHAOS) {
 		t.Fatal("the debug CHAOS HINFO question was declined")
 	}
@@ -204,9 +203,8 @@ func TestOnlyClassINIsResolved(t *testing.T) {
 // may not block, the question is answered where it lands, never handed on
 // to a forwarder or off to a worker.
 func TestDebugNSStatsAreAnsweredAheadOfForwarding(t *testing.T) {
-	was := debugns
-	t.Cleanup(func() { debugns = was })
-	debugns = true
+	was := debugns.Swap(true)
+	t.Cleanup(func() { debugns.Store(was) })
 
 	cfg := makeTestConfig()
 	cfg.ForwarderServers = []string{"192.0.2.53:53"}

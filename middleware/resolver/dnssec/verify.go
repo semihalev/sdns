@@ -8,8 +8,10 @@
 package dnssec
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -82,7 +84,8 @@ func IsSupportedDS(ds *dns.DS) bool {
 // not guarantee key-tag uniqueness: a colliding tag could otherwise
 // mask the KSK that actually authenticates the DS.
 func VerifyDS(keyMap map[uint16][]*dns.DNSKEY, parentDSSet []dns.RR) (bool, error) {
-	return verifyDSWithWork(keyMap, parentDSSet, nil)
+	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, nil, false)
+	return unsupportedOnly, err
 }
 
 // VerifyDSWithWork is VerifyDS with request-tree digest work accounting.
@@ -93,18 +96,42 @@ func VerifyDSWithWork(
 	parentDSSet []dns.RR,
 	work DSDigestWork,
 ) (bool, error) {
-	return verifyDSWithWork(keyMap, parentDSSet, work)
+	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, work, false)
+	return unsupportedOnly, err
 }
 
+// MatchDSWithWork is VerifyDSWithWork that also returns the keys a
+// supported parent DS points at, grouped by key tag. Only those keys
+// may authenticate the DNSKEY RRset itself (RFC 4035 §5.2): a key the
+// response carries beside them is trusted only once that RRset is.
+func MatchDSWithWork(
+	keyMap map[uint16][]*dns.DNSKEY,
+	parentDSSet []dns.RR,
+	work DSDigestWork,
+) (map[uint16][]*dns.DNSKEY, bool, error) {
+	return verifyDSWithWork(keyMap, parentDSSet, work, true)
+}
+
+// verifyDSWithWork stops at the first matched key unless all is set.
 func verifyDSWithWork(
 	keyMap map[uint16][]*dns.DNSKEY,
 	parentDSSet []dns.RR,
 	work DSDigestWork,
-) (bool, error) {
+	all bool,
+) (map[uint16][]*dns.DNSKEY, bool, error) {
 	dsRecords := uniqueSortedDSRecords(parentDSSet)
 	total := len(dsRecords)
 	supported := 0
 	var lastErr error
+	// With all, every DS is tried, not only up to the first match: each
+	// one may point at a different key, and any of them may be the one
+	// that signs the DNSKEY RRset. A key already matched is not digested
+	// again for another DS (the SHA-1 and SHA-256 DS of one key).
+	matched := make(map[uint16][]*dns.DNSKEY)
+	// Two DS records of one type may share a tag, one for each of two
+	// keys. A key measured against the first is compared to the second
+	// from the digest it already has, without spending the budget again.
+	var digests map[dsDigestKey][]byte
 	for _, parentDS := range dsRecords {
 		if !IsSupportedDS(parentDS) {
 			continue
@@ -132,48 +159,63 @@ func verifyDSWithWork(
 
 		// Decoded once for the whole candidate set: the parent's digest is
 		// what every candidate is measured against, and it does not change
-		// between them.
+		// between them. A digest of the wrong length for its type can
+		// match no key, so no key is hashed for it.
 		wantDigest, decodeErr := hex.DecodeString(parentDS.Digest)
-		if decodeErr != nil || len(wantDigest) == 0 {
+		hash, _ := dsDigestHash(parentDS.DigestType)
+		if decodeErr != nil || len(wantDigest) != hash.Size() {
 			lastErr = ErrMismatchingDS
 			continue
 		}
 
-		matched := false
 		var candidateUsed uint32
 		for _, ksk := range candidates {
-			if work != nil {
-				if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
-					return false, wrapWorkError(err)
+			if slices.Contains(matched[parentDS.KeyTag], ksk) {
+				continue
+			}
+			id := dsDigestKey{key: ksk, digestType: parentDS.DigestType}
+			got, seen := digests[id]
+			if !seen {
+				if work != nil {
+					if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
+						return nil, false, wrapWorkError(err)
+					}
 				}
+				var err error
+				got, err = runDSDigest(work, ksk, parentDS.DigestType)
+				if err != nil {
+					return nil, false, err
+				}
+				candidateUsed++
+				if digests == nil {
+					digests = make(map[dsDigestKey][]byte)
+				}
+				digests[id] = got
 			}
-
-			ok, err := runDSDigestMatch(work, ksk, parentDS.DigestType, wantDigest)
-			if err != nil {
-				return false, err
-			}
-			candidateUsed++
-			if ok {
-				matched = true
+			if got != nil && bytes.Equal(got, wantDigest) {
+				matched[parentDS.KeyTag] = append(matched[parentDS.KeyTag], ksk)
+				if !all {
+					return matched, false, nil
+				}
 				break
 			}
 			lastErr = ErrMismatchingDS
 		}
-		if matched {
-			return false, nil
-		}
 	}
 
+	if len(matched) > 0 {
+		return matched, false, nil
+	}
 	if total == 0 {
-		return false, ErrMissingKSK
+		return nil, false, ErrMissingKSK
 	}
 	if supported == 0 {
-		return true, ErrFailedToConvertKSK
+		return nil, true, ErrFailedToConvertKSK
 	}
 	if lastErr == nil {
 		lastErr = ErrMissingKSK
 	}
-	return false, lastErr
+	return nil, false, lastErr
 }
 
 type dnskeyIdentity struct {
@@ -316,24 +358,27 @@ func beginDSDigest(work DSDigestWork) (func(), error) {
 	return release, nil
 }
 
-// runDSDigestMatch charges the request tree for one DS digest and reports
-// whether key hashes to want. The comparison happens on the digest bytes
-// rather than through a dns.DS: the record, its hexadecimal digest and the
-// two oversized buffers behind them exist only to be compared and dropped.
-func runDSDigestMatch(
-	work DSDigestWork,
-	key *dns.DNSKEY,
-	digestType uint8,
-	want []byte,
-) (bool, error) {
+// runDSDigest charges the request tree for one DS digest and returns key's
+// digest under digestType, nil when there is none. The comparison happens
+// on the digest bytes rather than through a dns.DS: the record, its
+// hexadecimal digest and the two oversized buffers behind them exist only
+// to be compared and dropped.
+func runDSDigest(work DSDigestWork, key *dns.DNSKEY, digestType uint8) ([]byte, error) {
 	release, err := beginDSDigest(work)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if release != nil {
 		defer release()
 	}
-	return dsDigestMatches(key, digestType, want), nil
+	return dsDigest(key, digestType), nil
+}
+
+// dsDigestKey names one digest of one key, so a key is hashed once per
+// digest type however many DS records of that type carry its tag.
+type dsDigestKey struct {
+	key        *dns.DNSKEY
+	digestType uint8
 }
 
 // VerifyRRSIG validates that every in-zone RRset in msg is covered by at
@@ -348,7 +393,7 @@ func runDSDigestMatch(
 // error, expired) only causes the RRset to fail if no sibling signature
 // succeeds.
 func VerifyRRSIG(signer string, keys map[uint16][]*dns.DNSKEY, msg *dns.Msg) (bool, error) {
-	return verifyRRSIGWithWork(signer, keys, msg, nil)
+	return verifyRRSIGWithWork(signer, keys, msg, nil, nil)
 }
 
 // VerifyRRSIGWithWork is VerifyRRSIG with request-tree signature work
@@ -360,7 +405,31 @@ func VerifyRRSIGWithWork(
 	msg *dns.Msg,
 	work SignatureWork,
 ) (bool, error) {
-	return verifyRRSIGWithWork(signer, keys, msg, work)
+	return verifyRRSIGWithWork(signer, keys, msg, work, nil)
+}
+
+// VerifyRRSIGTrustedWithWork is VerifyRRSIGWithWork where a key signs
+// only once trust accepts it, asked just before that key's signature
+// check, after every check of the signature alone (validity period,
+// algorithm, covered RRset). A DNSKEY RRset is authenticated only by a
+// key its parent DS points at (RFC 4035 §5.2): with trust matching the
+// key against the DS, a key is digested only when its signature is next
+// to be tried, and an expired signature costs no digest. A trust error
+// skips the key like a failed signature; a work error ends the check.
+//
+// Trust calls ready just before it spends a DS digest on the key: ready
+// fails with a work error when the RRset has no signature check left for
+// the key, so no digest is spent on a key that could not be tried. A key
+// trust rules out without a digest, its tag in no DS or its match already
+// refused, is skipped without asking, as it would be with checks left.
+func VerifyRRSIGTrustedWithWork(
+	signer string,
+	keys map[uint16][]*dns.DNSKEY,
+	msg *dns.Msg,
+	work SignatureWork,
+	trust func(k *dns.DNSKEY, ready func() error) error,
+) (bool, error) {
+	return verifyRRSIGWithWork(signer, keys, msg, work, trust)
 }
 
 func verifyRRSIGWithWork(
@@ -368,6 +437,7 @@ func verifyRRSIGWithWork(
 	keys map[uint16][]*dns.DNSKEY,
 	msg *dns.Msg,
 	work SignatureWork,
+	trust func(k *dns.DNSKEY, ready func() error) error,
 ) (bool, error) {
 	if len(keys) == 0 {
 		return false, ErrMissingDNSKEY
@@ -520,7 +590,7 @@ func verifyRRSIGWithWork(
 		verified := false
 		var rrsetUsed uint32
 		for _, sig := range sigList {
-			if err := verifyOneSigWithWork(keys, set, sig, work, &rrsetUsed); err != nil {
+			if err := verifyOneSigTrusted(keys, set, sig, work, &rrsetUsed, trust); err != nil {
 				if IsWorkError(err) {
 					return false, err
 				}
@@ -652,6 +722,19 @@ func verifyOneSigWithWork(
 	work SignatureWork,
 	rrsetUsed *uint32,
 ) error {
+	return verifyOneSigTrusted(keys, set, sig, work, rrsetUsed, nil)
+}
+
+// verifyOneSigTrusted is verifyOneSigWithWork that, with trust set,
+// tries a key only once trust accepts it.
+func verifyOneSigTrusted(
+	keys map[uint16][]*dns.DNSKEY,
+	set []dns.RR,
+	sig *dns.RRSIG,
+	work SignatureWork,
+	rrsetUsed *uint32,
+	trust func(k *dns.DNSKEY, ready func() error) error,
+) error {
 	candidates, ok := keys[sig.KeyTag]
 	if !ok || len(candidates) == 0 {
 		return ErrMissingDNSKEY
@@ -701,14 +784,34 @@ func verifyOneSigWithWork(
 
 	var lastErr error = ErrMissingDNSKEY
 	var candidateUsed uint32
+	// ready is asked by trust ahead of a DS digest: a key that could not
+	// be tried for want of a signature check is not worth one.
+	ready := func() error {
+		if work == nil {
+			return nil
+		}
+		return wrapWorkError(work.CheckRRsetSignature(*rrsetUsed))
+	}
 	for _, k := range eligible {
 		if work != nil {
 			if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
 				return wrapWorkError(err)
 			}
-			if err := work.CheckRRsetSignature(*rrsetUsed); err != nil {
-				return wrapWorkError(err)
+		}
+		if trust != nil {
+			// A key trust rejects was still a candidate: it may have cost
+			// a DS digest, so it counts toward the same-tag cap.
+			if err := trust(k, ready); err != nil {
+				if IsWorkError(err) {
+					return err
+				}
+				candidateUsed++
+				lastErr = err
+				continue
 			}
+		}
+		if err := ready(); err != nil {
+			return err
 		}
 
 		err := runSignatureVerification(work, k, sig, set)

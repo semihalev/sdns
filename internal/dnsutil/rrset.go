@@ -161,7 +161,9 @@ func DnameTarget(msg *dns.Msg) string {
 
 	for _, r := range msg.Answer {
 		dname, ok := r.(*dns.DNAME)
-		if !ok {
+		// A DNAME of another class redirects nothing in the question's:
+		// it would start a sub-query whose rcode the answer then takes.
+		if !ok || dname.Hdr.Class != q.Qclass {
 			continue
 		}
 		ownerLabels := dns.CountLabel(dname.Header().Name)

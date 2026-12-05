@@ -129,7 +129,7 @@ func Test_provenInsecureDelegation_OptOutSpan(t *testing.T) {
 	keyResp := new(dns.Msg)
 	keyResp.SetQuestion(parent, dns.TypeDNSKEY)
 	keyResp.Response = true
-	keyResp.Answer = []dns.RR{key}
+	keyResp.Answer = []dns.RR{key, signRRSetRes(t, key, priv, []dns.RR{key})}
 
 	r := &Resolver{}
 	var store middleware.Store = &cannedDNSSECStore{byQtype: map[uint16]*dns.Msg{
@@ -182,7 +182,7 @@ func Test_provenInsecureDelegation_StrippedSignaturesStayBogus(t *testing.T) {
 	keyResp := new(dns.Msg)
 	keyResp.SetQuestion(parent, dns.TypeDNSKEY)
 	keyResp.Response = true
-	keyResp.Answer = []dns.RR{key}
+	keyResp.Answer = []dns.RR{key, signRRSetRes(t, key, priv, []dns.RR{key})}
 
 	r := &Resolver{}
 	var store middleware.Store = &cannedDNSSECStore{byQtype: map[uint16]*dns.Msg{

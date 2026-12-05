@@ -427,6 +427,21 @@ func TestCNAMEChaseRequestLocalFailureDoesNotEnterFailureCache(t *testing.T) {
 			wantCode: middleware.RecursionWorkEDECode,
 		},
 		{
+			// Shadow mode latches no enforcement error: only the
+			// response's own mark keeps it out of the shared cache.
+			name: "shadow queryer ceiling",
+			setup: func(_ *testing.T, _ dns.Question) (context.Context, error) {
+				ledger := middleware.NewRecursionWorkLedger(middleware.RecursionWorkPolicy{
+					Mode:               middleware.RecursionWorkShadow,
+					MaxOutboundQueries: 32,
+					MaxInternalQueries: 1,
+				})
+				err := &middleware.RecursionWorkLimitError{Kind: middleware.RecursionWorkInternalQuery, Limit: 4}
+				return middleware.WithRecursionWork(context.Background(), ledger), err
+			},
+			wantCode: middleware.RecursionWorkEDECode,
+		},
+		{
 			name: "resolution attempt limit",
 			setup: func(t *testing.T, q dns.Question) (context.Context, error) {
 				t.Helper()

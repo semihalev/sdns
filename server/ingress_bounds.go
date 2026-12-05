@@ -69,6 +69,29 @@ const (
 	// doqJobBytes: a DoQ stream's slab is the TCP small pair, plus the
 	// goroutine serving the stream.
 	doqJobBytes = tcpSmallJobBytes + 8<<10
+	// doh3ConnBytes: one held HTTP/3 connection, its QUIC state plus the
+	// HTTP/3 control streams and QPACK tables, measured at about 140KB of
+	// RSS each over 128 idle connections and rounded up, plus the stream
+	// data its receive window lets a client park unread, plus the request
+	// streams it may hold open.
+	doh3ConnBytes = 160<<10 + doh3ConnWindow + doh3Streams*doh3StreamBytes
+	// doh3Streams is the request streams a connection may hold open at
+	// once. quic-go reads each one's headers into a buffer of its own,
+	// with a goroutine per stream, before the request reaches a job slot:
+	// doh3StreamBytes prices that, the header block (16KB at most), its
+	// decoded fields and the goroutine.
+	doh3Streams     = 16
+	doh3StreamBytes = 16<<10 + 16<<10 + 8<<10
+	// doh3ConnWindow and doh3StreamWindow are the QUIC receive windows:
+	// a stream fits the largest request, its headers (16KB) and body
+	// (64KB) with framing, and a connection one such stream beside small
+	// ones.
+	doh3StreamWindow = 96 << 10
+	doh3ConnWindow   = 128 << 10
+	// doh3JobBytes: a request being served, its headers, its body read
+	// whole (64KB, in a buffer grown to fit), the packed reply (64KB at
+	// most) and the goroutine serving it.
+	doh3JobBytes = 16<<10 + 80<<10 + 64<<10 + 8<<10
 
 	// Ceilings, because past these the resolver's own in-flight bound
 	// (MaxConcurrentQueries, 10000 by default) is what queries wait on,
@@ -120,6 +143,8 @@ func (p resourcePlan) publish() {
 	set("tcp_large_jobs", int64(p.tcpLargeJobs))
 	set("doq_conns", int64(p.doqConns))
 	set("doq_jobs", int64(p.doqJobs))
+	set("doh3_conns", int64(p.doh3Conns))
+	set("doh3_jobs", int64(p.doh3Jobs))
 }
 
 // resourcePlan is the one set of derived bounds a Server's engines read.
@@ -144,6 +169,11 @@ type resourcePlan struct {
 	// connections share one socket, so no descriptor bound applies.
 	doqConns int
 	doqJobs  int
+	// doh3Conns and doh3Jobs bound the DoH3 listener, zero when DoH is
+	// off: connections held at once, handshakes included, and requests
+	// served at once.
+	doh3Conns int
+	doh3Jobs  int
 }
 
 type planInputs struct {
@@ -152,7 +182,9 @@ type planInputs struct {
 	streamEngines int
 	// doq adds the DoQ engine, which takes a stream share of its own.
 	doq bool
-	fd  uint64
+	// doh3 adds the DoH3 listener, which takes a stream share of its own.
+	doh3 bool
+	fd   uint64
 	// sockets is the platform's UDP fan-out before the memory tier has
 	// its say (reuseport_*.go).
 	sockets int
@@ -161,17 +193,18 @@ type planInputs struct {
 // defaultResourcePlan derives the plan for this process and this many
 // stream engines.
 func defaultResourcePlan(streamEngines int) resourcePlan {
-	return defaultResourcePlanWith(streamEngines, false)
+	return defaultResourcePlanWith(streamEngines, false, false)
 }
 
 // defaultResourcePlanWith is defaultResourcePlan with the DoQ engine
-// taking a share of its own when doq is set.
-func defaultResourcePlanWith(streamEngines int, doq bool) resourcePlan {
+// and the DoH3 listener each taking a share of their own when set.
+func defaultResourcePlanWith(streamEngines int, doq, doh3 bool) resourcePlan {
 	return computeResourcePlan(planInputs{
 		budget:        memoryBudget(),
 		cpus:          runtime.GOMAXPROCS(0),
 		streamEngines: streamEngines,
 		doq:           doq,
+		doh3:          doh3,
 		fd:            fdSoftLimit(),
 		sockets:       defaultUDPWorkers(),
 	})
@@ -265,6 +298,9 @@ func computeResourcePlan(in planInputs) resourcePlan {
 	// they are priced together.
 	shares := engines
 	if in.doq {
+		shares++
+	}
+	if in.doh3 {
 		shares++
 	}
 	streamAllowance := allowance / int64(shares)
@@ -361,6 +397,16 @@ func computeResourcePlan(in planInputs) resourcePlan {
 		doqConns = int(streamAllowance / 2 / doqConnBytes)
 		doqConns = min(max(doqConns, connsFloor), maxDoQConns)
 	}
+	// DoH3: the same split, connections and the requests served at once.
+	// The ceilings are DoQ's on purpose: jobs, like DoQ's, past the
+	// resolver's own in-flight bound wait on it, not on the front door.
+	var doh3Conns, doh3Jobs int
+	if in.doh3 {
+		doh3Jobs = int(streamAllowance / 2 / doh3JobBytes)
+		doh3Jobs = min(max(doh3Jobs, connsFloor), maxSmallJobs)
+		doh3Conns = int(streamAllowance / 2 / doh3ConnBytes)
+		doh3Conns = min(max(doh3Conns, connsFloor), maxDoQConns)
+	}
 
 	return resourcePlan{
 		udpSockets:    sockets,
@@ -373,6 +419,8 @@ func computeResourcePlan(in planInputs) resourcePlan {
 		tcpConnsFD:    fdConnCap,
 		doqConns:      doqConns,
 		doqJobs:       doqJobs,
+		doh3Conns:     doh3Conns,
+		doh3Jobs:      doh3Jobs,
 	}
 }
 
@@ -389,7 +437,8 @@ func (p resourcePlan) worstCaseBytes(streamEngines int) int64 {
 		int64(p.tcpSmallJobs)*tcpSmallJobBytes +
 		int64(p.tcpLargeJobs)*tcpLargeJobBytes
 	doq := int64(p.doqConns)*doqConnBytes + int64(p.doqJobs)*doqJobBytes
-	return udp*udpSlabBytes + int64(streamEngines)*stream + doq
+	doh3 := int64(p.doh3Conns)*doh3ConnBytes + int64(p.doh3Jobs)*doh3JobBytes
+	return udp*udpSlabBytes + int64(streamEngines)*stream + doq + doh3
 }
 
 // memoryBudget is how much memory this process may use: the machine's,

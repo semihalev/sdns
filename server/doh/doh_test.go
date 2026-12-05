@@ -260,6 +260,35 @@ func Test_dohWireGETerror(t *testing.T) {
 	}
 }
 
+// GHSA-9hmw-5658-4j8w: a GET dns= parameter decoding past the largest
+// DNS message is refused before it is decoded, the same bound as POST,
+// even when a valid query leads it.
+func Test_dohWireGEToversized(t *testing.T) {
+	t.Parallel()
+
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	raw, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	padded := make([]byte, maxMsgSize+1)
+	copy(padded, raw)
+
+	w := httptest.NewRecorder()
+	request, err := http.NewRequest("GET", "/dns-query?dns="+base64.RawURLEncoding.EncodeToString(padded), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.RemoteAddr = "127.0.0.1:0"
+
+	handleTest(w, request)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
 func Test_dohWireGETbadquery(t *testing.T) {
 	t.Parallel()
 

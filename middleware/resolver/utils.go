@@ -212,6 +212,7 @@ func ReleaseConn(co *Conn) {
 	}
 
 	co.UDPSize = 0
+	co.AcceptBareFormErr = false
 	co.Conn = nil
 
 	connPool.Put(co)

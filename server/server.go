@@ -91,7 +91,7 @@ func New(cfg *config.Config) *Server {
 	if len(cfg.BindTLS) > 0 {
 		engines = 2
 	}
-	plan := defaultResourcePlanWith(engines, len(cfg.BindDOQ) > 0)
+	plan := defaultResourcePlanWith(engines, len(cfg.BindDOQ) > 0, len(cfg.BindDOH) > 0)
 	plan.publish()
 
 	timeout := cfg.QueryTimeout.Duration
@@ -110,7 +110,7 @@ func New(cfg *config.Config) *Server {
 	if len(cfg.BindDOH) > 0 {
 		s.listeners = append(s.listeners,
 			newDOHListener(cfg.BindDOH, s, s, timeout),
-			newDOH3Listener(cfg.BindDOH, s, s),
+			newDOH3Listener(cfg.BindDOH, s, s, plan),
 		)
 	}
 	if len(cfg.BindDOQ) > 0 {
@@ -248,10 +248,17 @@ func (s *Server) altSvcPort(r *http.Request) string {
 	return ""
 }
 
-// ServeHTTP implements http.Handler (DoH + DoH3).
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// setDoHHeaders sets the headers every DoH reply carries, an error
+// included: without the CORS one a page on another origin cannot read
+// the status.
+func setDoHHeaders(w http.ResponseWriter) {
 	w.Header().Set("Server", "sdns")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+}
+
+// ServeHTTP implements http.Handler (DoH + DoH3).
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setDoHHeaders(w)
 
 	if r.ProtoMajor < 3 {
 		if port := s.altSvcPort(r); port != "" {

@@ -158,9 +158,13 @@ var validatorSupport = func() (algorithms, digests []string) {
 //  3. An RRSIG question no longer takes the referrals on its way for
 //     insecure; earlier builds then admitted every later answer from such
 //     a zone unvalidated.
+//  4. A DNSKEY RRset is authenticated only by a key its parent DS matches,
+//     and records of a class other than the question's are dropped;
+//     earlier builds admitted answers signed by a key without a DS as
+//     secure, and stored such records under the question's key.
 //
 // A variable only so a test can stand in for the build before.
-var snapshotSemantics = 3
+var snapshotSemantics = 4
 
 // snapshotFingerprint names the configuration a saved cache is valid
 // under: what decides which answers the cache is handed and whether they

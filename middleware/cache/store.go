@@ -645,6 +645,10 @@ func (s *Store) SetFromResponseScoped(key uint64, resp *dns.Msg, scope netip.Pre
 }
 
 func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool) {
+	// Direct writers (the resolver's own store, a prefetch) skip
+	// ResponseWriter.WriteMsg, so the class rule is applied here too.
+	resp = dropForeignClass(resp)
+
 	// One clock for the whole admission: classification, the lifetime, the
 	// entry's stored instant and what it may carry all read now.
 	now := time.Now()
@@ -743,6 +747,9 @@ func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg
 	if expected == nil || len(resp.Question) == 0 {
 		return false
 	}
+	// A refresh comes from the cache-less prefetch pipeline, past
+	// ResponseWriter.WriteMsg: apply its class rule here.
+	resp = dropForeignClass(resp)
 
 	// One clock for the whole admission: classification, the lifetime, the
 	// entry's stored instant and what it may carry all read now.

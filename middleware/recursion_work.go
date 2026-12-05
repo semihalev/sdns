@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -239,11 +240,18 @@ func (l *RecursionWorkLedger) DebitBestEffort(kind RecursionWorkKind) error {
 }
 
 func (l *RecursionWorkLedger) debit(kind RecursionWorkKind, latchRejection bool) error {
+	_, err := l.debitCounted(kind, latchRejection)
+	return err
+}
+
+// debitCounted is debit that also returns the counter value this debit
+// produced, zero when accounting is off.
+func (l *RecursionWorkLedger) debitCounted(kind RecursionWorkKind, latchRejection bool) (uint32, error) {
 	if err, control := l.controlError(); control {
-		return err
+		return 0, err
 	}
 	if l == nil || !l.policy.Enabled() {
-		return nil
+		return 0, nil
 	}
 
 	counter, limit, bit, ok := l.aggregateDimension(kind)
@@ -253,22 +261,62 @@ func (l *RecursionWorkLedger) debit(kind RecursionWorkKind, latchRejection bool)
 	if l.policy.Mode == RecursionWorkShadow {
 		// Exactly one goroutine observes the crossing, so work beyond the
 		// limit does not repeat the atomic exhaustion update.
-		if counter.Add(1) == limit+1 {
+		used := counter.Add(1)
+		if used == limit+1 {
 			l.markExhausted(kind, bit, false)
 		}
-		return nil
+		return used, nil
 	}
 
 	for {
 		used := counter.Load()
 		if used >= limit {
 			l.markExhausted(kind, bit, latchRejection)
-			return &RecursionWorkLimitError{Kind: kind, Limit: limit}
+			return used, &RecursionWorkLimitError{Kind: kind, Limit: limit}
 		}
 		if counter.CompareAndSwap(used, used+1) {
-			return nil
+			return used + 1, nil
 		}
 	}
+}
+
+// shadowQueryerCeilingFactor sets the one limit shadow mode enforces: an
+// internal query dispatched through a Queryer (CNAME chase, glue-less NS
+// addresses, DNAME target) is refused once the request tree has made more
+// than this many times MaxInternalQueries. These re-entry paths are where a
+// hostile zone turns one client query into an endless CNAME chain or a
+// glue-less NS tree, so they stay bounded while the budgets themselves
+// are only observed. The factor keeps legitimate deep lookups clear of it.
+const shadowQueryerCeilingFactor = 4
+
+// debitQueryerWork debits one internal query for a Queryer dispatch and, in
+// shadow mode, refuses it past the Queryer ceiling. The decision reads the
+// value this debit produced, so of two lookups racing for the last slot
+// exactly one passes.
+func debitQueryerWork(ctx context.Context) error {
+	ledger := recursionWorkForUse(ctx)
+	if ledger == nil {
+		return nil
+	}
+	used, err := ledger.debitCounted(RecursionWorkInternalQuery, !IsBestEffortRecursionWork(ctx))
+	if err != nil {
+		return err
+	}
+	return ledger.shadowQueryerCeiling(used)
+}
+
+// shadowQueryerCeiling reports whether used, the internal-query count a
+// shadow-mode debit produced, is past the Queryer ceiling. It does not
+// latch: the refused lookup fails on its own, as a failed lookup would.
+func (l *RecursionWorkLedger) shadowQueryerCeiling(used uint32) error {
+	if !l.isLive() || l.policy.Mode != RecursionWorkShadow {
+		return nil
+	}
+	ceiling := uint64(l.policy.MaxInternalQueries) * shadowQueryerCeilingFactor
+	if uint64(used) <= ceiling {
+		return nil
+	}
+	return &RecursionWorkLimitError{Kind: RecursionWorkInternalQuery, Limit: uint32(min(ceiling, math.MaxUint32))}
 }
 
 // CheckLocal checks a per-validation-object limit before the next item is

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 func TestLookupV4NssDefersRosterBehindGlue(t *testing.T) {
 	r := newAttackHarnessResolver(&authority.Servers{Zone: "example."})
 	r.startEnrichPools()
-	queryer := new(selectiveNSAddressQueryer)
+	queryer := &syncCallQueryer{selectiveNSAddressQueryer: new(selectiveNSAddressQueryer)}
 	installAttackQueryer(r, queryer)
 
 	q := dns.Question{Name: "child.example.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}
@@ -36,7 +37,8 @@ func TestLookupV4NssDefersRosterBehindGlue(t *testing.T) {
 		"deferred.child.example.": {},
 	}
 
-	err := r.lookupV4Nss(context.Background(), q, servers, internalcache.Key(q), nil,
+	ctx := context.WithValue(context.Background(), syncCallKey{}, true)
+	err := r.lookupV4Nss(ctx, q, servers, internalcache.Key(q), nil,
 		foundv4, hosts, false, lease.Until(time.Now().Add(time.Minute)))
 	if err != nil {
 		t.Fatalf("lookupV4Nss: %v", err)
@@ -44,8 +46,9 @@ func TestLookupV4NssDefersRosterBehindGlue(t *testing.T) {
 
 	// Two glued NAMES behind one endpoint are one point of failure, so the
 	// floor demands exactly one more synchronous resolution, and not one
-	// more than that.
-	if calls := queryer.calls.Load(); calls != 1 {
+	// more than that. The lane may already be resolving the rest, on a
+	// context of its own, so only the walk's calls are counted here.
+	if calls := queryer.sync.Load(); calls != 1 {
 		t.Fatalf("synchronous lookups = %d, want exactly one to reach the endpoint floor", calls)
 	}
 
@@ -66,6 +69,23 @@ func TestLookupV4NssDefersRosterBehindGlue(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// syncCallKey marks the context of the walk under test, which the lane's
+// detached context does not carry.
+type syncCallKey struct{}
+
+// syncCallQueryer counts apart the calls made on the walk's own context.
+type syncCallQueryer struct {
+	*selectiveNSAddressQueryer
+	sync atomic.Int32
+}
+
+func (q *syncCallQueryer) Query(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	if ctx.Value(syncCallKey{}) != nil {
+		q.sync.Add(1)
+	}
+	return q.selectiveNSAddressQueryer.Query(ctx, req)
 }
 
 // TestEnrichShedsWithoutPools pins the shed contract for bare resolvers and

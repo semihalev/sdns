@@ -115,7 +115,7 @@ func (q *pipelineQueryer) Query(ctx context.Context, req *dns.Msg) (*dns.Msg, er
 	if depth >= maxQueryerRecursion {
 		return nil, ErrMaxRecursion
 	}
-	if err := DebitRecursionWork(ctx, RecursionWorkInternalQuery); err != nil {
+	if err := debitQueryerWork(ctx); err != nil {
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, queryerDepthKey, depth+1)

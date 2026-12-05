@@ -1,7 +1,6 @@
 package dnssec
 
 import (
-	"bytes"
 	"crypto"
 	"encoding/base64"
 	"encoding/binary"
@@ -80,39 +79,40 @@ func oversizedKeyMaterial(publicKey string) bool {
 	return false
 }
 
-// dsDigestMatches reports whether key hashes to want under digestType.
+// dsDigest returns key's digest under digestType, nil when there is none:
+// an unsupported digest type or a key that cannot be packed.
 //
 // This is the RFC 4034 §5.1.4 digest, hash(canonical owner name | flags |
-// protocol | algorithm | public key), computed straight into the comparison.
+// protocol | algorithm | public key), computed as bytes to compare.
 // Producing a dns.DS to compare instead costs a 4096-octet key buffer, a
 // 255-octet owner buffer, the record itself and a hexadecimal rendering of
 // the digest, for every candidate key of every delegation; none of it is
 // wanted here beyond the bytes.
-func dsDigestMatches(key *dns.DNSKEY, digestType uint8, want []byte) bool {
-	if key == nil || len(want) == 0 {
-		return false
+func dsDigest(key *dns.DNSKEY, digestType uint8) []byte {
+	if key == nil {
+		return nil
 	}
 	hash, ok := dsDigestHash(digestType)
-	if !ok || !hash.Available() || hash.Size() != len(want) {
-		return false
+	if !ok || !hash.Available() {
+		return nil
 	}
 
 	if oversizedKeyMaterial(key.PublicKey) {
-		return false
+		return nil
 	}
 
 	// The public key travels as base64 in the record, so this decode is what
 	// the digest is actually over.
 	public, err := base64.StdEncoding.DecodeString(key.PublicKey)
 	if err != nil || len(public) == 0 || len(public) > maxDSKeyMaterial {
-		return false
+		return nil
 	}
 
 	name := dns.CanonicalName(key.Hdr.Name)
 	owner := make([]byte, min(len(name)+1, 255))
 	end, err := dns.PackDomainName(name, owner, 0, nil, false)
 	if err != nil || end == 0 {
-		return false
+		return nil
 	}
 
 	var rdata [4]byte
@@ -124,8 +124,5 @@ func dsDigestMatches(key *dns.DNSKEY, digestType uint8, want []byte) bool {
 	digest.Write(owner[:end])
 	digest.Write(rdata[:])
 	digest.Write(public)
-
-	// Sum into a stack buffer: the largest digest this accepts is SHA-512.
-	var sum [64]byte
-	return bytes.Equal(digest.Sum(sum[:0]), want)
+	return digest.Sum(nil)
 }

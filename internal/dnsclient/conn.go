@@ -28,9 +28,16 @@ var ErrQuestion = errors.New("dns: response question did not match request")
 // (either a connected UDP socket or a TCP/TLS stream) and tracks the
 // negotiated UDP receive size.
 type Conn struct {
-	net.Conn               // underlying connection
-	UDPSize         uint16 // minimum receive buffer for UDP messages
-	cancelInterrupt cancelInterruptState
+	net.Conn        // underlying connection
+	UDPSize  uint16 // minimum receive buffer for UDP messages
+	// AcceptBareFormErr takes a FORMERR with no question as the reply to
+	// a query with an OPT record, for a caller that retries such a query
+	// without EDNS (RFC 6891 §7). Off, it is a mismatch like any other.
+	AcceptBareFormErr bool
+	// SkipQuestionCheck takes a reply whatever its question section, the
+	// Client option of the same name. The ID, QR and opcode checks stay.
+	SkipQuestionCheck bool
+	cancelInterrupt   cancelInterruptState
 }
 
 // ExchangeContext performs Exchange with a cancellation interrupt bound to
@@ -66,16 +73,35 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 	if _, ok := co.Conn.(net.PacketConn); ok {
 		// UDP: a connected socket can still surface a stray or late
 		// datagram, a reply to an earlier query that already timed out,
-		// or a packet spoofed from the peer address. Skip mismatched IDs
-		// and keep reading until the matching response or the read
-		// deadline, matching miekg/dns.Client so a single stray packet
-		// can't fail a healthy upstream. The caller's read deadline bounds
-		// the loop.
+		// or a packet spoofed from the peer address. Skip every datagram
+		// that is not the answer, a runt, one that fails to unpack, a
+		// query (QR clear), a mismatched ID, opcode or question, and keep
+		// reading until the matching response or the read deadline, so
+		// one injected packet can't fail a healthy upstream. The caller's
+		// read deadline bounds the loop.
+		var mismatched *dns.Msg
 		for {
 			r, err = co.ReadMsg()
-			if err != nil || r.Id == m.Id {
+			if err == nil {
+				if r.Id != m.Id || !r.Response || r.Opcode != m.Opcode {
+					continue
+				}
+				if !co.answersQuestion(m, r) {
+					mismatched = r
+					continue
+				}
 				break
 			}
+			if r == nil && !errors.Is(err, dns.ErrShortRead) {
+				// The socket itself failed: deadline, refused, closed.
+				break
+			}
+			// A datagram that does not parse.
+		}
+		if err != nil && mismatched != nil {
+			// The only reply with our ID asked something else; report
+			// that rather than a bare timeout, it is the security signal.
+			r, err = mismatched, ErrQuestion
 		}
 	} else {
 		// TCP/TLS is a stream with a single in-flight response, so a
@@ -84,14 +110,30 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 		if err == nil && r.Id != m.Id {
 			err = dns.ErrId
 		}
-	}
-	if err == nil && len(m.Question) > 0 && !QuestionMatches(m.Question[0], r.Question) {
-		err = ErrQuestion
+		if err == nil && !co.answersQuestion(m, r) {
+			err = ErrQuestion
+		}
 	}
 
 	rtt = time.Since(t)
 
 	return r, rtt, err
+}
+
+// answersQuestion reports whether r may be taken as the reply to req.
+// With AcceptBareFormErr it also accepts a bare FORMERR to a query with
+// an OPT record: a responder that cannot parse EDNS (or a middlebox in
+// front of it) has no question to echo (RFC 6891 §7). It carries no
+// records, so it cannot plant a cache entry (#469). To a query without
+// an OPT it is not the EDNS refusal, and no caller retries it, so it
+// is skipped like any other mismatch.
+func (co *Conn) answersQuestion(req, r *dns.Msg) bool {
+	if co.SkipQuestionCheck || len(req.Question) == 0 || QuestionMatches(req.Question[0], r.Question) {
+		return true
+	}
+	return co.AcceptBareFormErr && req.IsEdns0() != nil &&
+		r.Rcode == dns.RcodeFormatError && len(r.Question) == 0 &&
+		len(r.Answer) == 0 && len(r.Ns) == 0 && len(r.Extra) == 0
 }
 
 // QuestionMatches reports whether the response's question section
