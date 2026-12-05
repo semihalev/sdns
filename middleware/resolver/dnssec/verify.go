@@ -10,6 +10,7 @@ package dnssec
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -82,7 +83,8 @@ func IsSupportedDS(ds *dns.DS) bool {
 // not guarantee key-tag uniqueness: a colliding tag could otherwise
 // mask the KSK that actually authenticates the DS.
 func VerifyDS(keyMap map[uint16][]*dns.DNSKEY, parentDSSet []dns.RR) (bool, error) {
-	return verifyDSWithWork(keyMap, parentDSSet, nil)
+	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, nil)
+	return unsupportedOnly, err
 }
 
 // VerifyDSWithWork is VerifyDS with request-tree digest work accounting.
@@ -93,6 +95,19 @@ func VerifyDSWithWork(
 	parentDSSet []dns.RR,
 	work DSDigestWork,
 ) (bool, error) {
+	_, unsupportedOnly, err := verifyDSWithWork(keyMap, parentDSSet, work)
+	return unsupportedOnly, err
+}
+
+// MatchDSWithWork is VerifyDSWithWork that also returns the keys a
+// supported parent DS points at, grouped by key tag. Only those keys
+// may authenticate the DNSKEY RRset itself (RFC 4035 §5.2): a key the
+// response carries beside them is trusted only once that RRset is.
+func MatchDSWithWork(
+	keyMap map[uint16][]*dns.DNSKEY,
+	parentDSSet []dns.RR,
+	work DSDigestWork,
+) (map[uint16][]*dns.DNSKEY, bool, error) {
 	return verifyDSWithWork(keyMap, parentDSSet, work)
 }
 
@@ -100,11 +115,16 @@ func verifyDSWithWork(
 	keyMap map[uint16][]*dns.DNSKEY,
 	parentDSSet []dns.RR,
 	work DSDigestWork,
-) (bool, error) {
+) (map[uint16][]*dns.DNSKEY, bool, error) {
 	dsRecords := uniqueSortedDSRecords(parentDSSet)
 	total := len(dsRecords)
 	supported := 0
 	var lastErr error
+	// Every DS is tried, not only up to the first match: each one may
+	// point at a different key, and any of them may be the one that
+	// signs the DNSKEY RRset. A key already matched is not digested
+	// again for another DS (the SHA-1 and SHA-256 DS of one key).
+	matched := make(map[uint16][]*dns.DNSKEY)
 	for _, parentDS := range dsRecords {
 		if !IsSupportedDS(parentDS) {
 			continue
@@ -139,41 +159,43 @@ func verifyDSWithWork(
 			continue
 		}
 
-		matched := false
 		var candidateUsed uint32
 		for _, ksk := range candidates {
+			if slices.Contains(matched[parentDS.KeyTag], ksk) {
+				continue
+			}
 			if work != nil {
 				if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
-					return false, wrapWorkError(err)
+					return nil, false, wrapWorkError(err)
 				}
 			}
 
 			ok, err := runDSDigestMatch(work, ksk, parentDS.DigestType, wantDigest)
 			if err != nil {
-				return false, err
+				return nil, false, err
 			}
 			candidateUsed++
 			if ok {
-				matched = true
+				matched[parentDS.KeyTag] = append(matched[parentDS.KeyTag], ksk)
 				break
 			}
 			lastErr = ErrMismatchingDS
 		}
-		if matched {
-			return false, nil
-		}
 	}
 
+	if len(matched) > 0 {
+		return matched, false, nil
+	}
 	if total == 0 {
-		return false, ErrMissingKSK
+		return nil, false, ErrMissingKSK
 	}
 	if supported == 0 {
-		return true, ErrFailedToConvertKSK
+		return nil, true, ErrFailedToConvertKSK
 	}
 	if lastErr == nil {
 		lastErr = ErrMissingKSK
 	}
-	return false, lastErr
+	return nil, false, lastErr
 }
 
 type dnskeyIdentity struct {

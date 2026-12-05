@@ -3768,7 +3768,7 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 		return false, fmt.Errorf("DS RR set empty")
 	}
 
-	unsupportedOnly, err := dnssec.VerifyDSWithWork(keys, parentdsRR, r.dnssecWork(ctx))
+	dsKeys, unsupportedOnly, err := dnssec.MatchDSWithWork(keys, parentdsRR, r.dnssecWork(ctx))
 	if err != nil {
 		zlog.Debug("DNSSEC DS verify failed", "signer", signer, "signed", signed, "error", err.Error(), "unsupported only", unsupportedOnly)
 		if unsupportedOnly {
@@ -3780,7 +3780,16 @@ func (r *Resolver) verifyDNSSEC(ctx context.Context, signer, signed string, resp
 		return
 	}
 
-	if ok, err = dnssec.VerifyRRSIGWithWork(signer, keys, resp, r.dnssecWork(ctx)); err != nil {
+	// The DNSKEY RRset itself is authenticated only by a key the parent
+	// DS points at (RFC 4035 §5.2); any other key in it is trusted once
+	// that RRset is. Answers below take the keys msg came with: that
+	// DNSKEY response was validated through this same branch.
+	signingKeys := keys
+	if msg == resp {
+		signingKeys = dsKeys
+	}
+
+	if ok, err = dnssec.VerifyRRSIGWithWork(signer, signingKeys, resp, r.dnssecWork(ctx)); err != nil {
 		return
 	}
 
