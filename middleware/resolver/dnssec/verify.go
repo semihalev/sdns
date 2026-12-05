@@ -159,9 +159,11 @@ func verifyDSWithWork(
 
 		// Decoded once for the whole candidate set: the parent's digest is
 		// what every candidate is measured against, and it does not change
-		// between them.
+		// between them. A digest of the wrong length for its type can
+		// match no key, so no key is hashed for it.
 		wantDigest, decodeErr := hex.DecodeString(parentDS.Digest)
-		if decodeErr != nil || len(wantDigest) == 0 {
+		hash, _ := dsDigestHash(parentDS.DigestType)
+		if decodeErr != nil || len(wantDigest) != hash.Size() {
 			lastErr = ErrMismatchingDS
 			continue
 		}
@@ -782,6 +784,13 @@ func verifyOneSigTrusted(
 				return wrapWorkError(err)
 			}
 		}
+		// Ahead of trust: a key that could not be tried for want of a
+		// signature check is not worth a DS digest.
+		if work != nil {
+			if err := work.CheckRRsetSignature(*rrsetUsed); err != nil {
+				return wrapWorkError(err)
+			}
+		}
 		if trust != nil {
 			// A key trust rejects was still a candidate: it may have cost
 			// a DS digest, so it counts toward the same-tag cap.
@@ -792,11 +801,6 @@ func verifyOneSigTrusted(
 				candidateUsed++
 				lastErr = err
 				continue
-			}
-		}
-		if work != nil {
-			if err := work.CheckRRsetSignature(*rrsetUsed); err != nil {
-				return wrapWorkError(err)
 			}
 		}
 

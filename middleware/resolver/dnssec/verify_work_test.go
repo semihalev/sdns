@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -73,8 +74,9 @@ func mismatchingDSSet(tb testing.TB, records []dns.RR) []dns.RR {
 	}
 	mismatch := *ds
 	// Keep every cheap compatibility field intact while ensuring no real
-	// SHA-256 DNSKEY digest can match.
-	mismatch.Digest = "00"
+	// SHA-256 DNSKEY digest can match. The digest keeps its full length:
+	// a short one is refused before any key is hashed.
+	mismatch.Digest = strings.Repeat("0", len(ds.Digest))
 	return []dns.RR{&mismatch}
 }
 

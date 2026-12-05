@@ -357,7 +357,8 @@ func TestVerifyDNSSECExpiredSignatureSpendsNoDSDigest(t *testing.T) {
 
 // One RRset's signature checks are counted across every key tried on
 // it: a bad signature from the first KSK and a good one from the second
-// are two checks of one RRset, over a limit of one.
+// are two checks of one RRset, over a limit of one. The second key, never
+// tried, costs no DS digest.
 func TestVerifyDNSSECRRsetSignatureLimitSpansKeys(t *testing.T) {
 	zone := "example.test."
 	firstKSK, _, secondKSK, secondPriv := orderedKSKs(t, zone)
@@ -379,8 +380,33 @@ func TestVerifyDNSSECRRsetSignatureLimitSpansKeys(t *testing.T) {
 	if ok || !dnssec.IsWorkError(err) {
 		t.Fatalf("verifyDNSSEC over the RRset signature limit = (%v, %v), want a work error", ok, err)
 	}
-	if got := ledger.Snapshot().SignatureChecks; got != 1 {
-		t.Fatalf("signature checks = %d, want 1", got)
+	snap := ledger.Snapshot()
+	if snap.SignatureChecks != 1 || snap.DSDigests != 1 {
+		t.Fatalf("signature checks = %d, DS digests = %d, want 1 and 1", snap.SignatureChecks, snap.DSDigests)
+	}
+}
+
+// A DS whose digest is too short for its type matches no key, so no key
+// is hashed for it.
+func TestVerifyDNSSECShortDSDigestHashesNoKey(t *testing.T) {
+	zone := "example.test."
+	ksk, priv := makeZoneKeyRes(t, zone)
+	keys := []dns.RR{ksk}
+	ds := ksk.ToDS(dns.SHA256)
+	ds.Digest = ds.Digest[:len(ds.Digest)-2]
+
+	resp := new(dns.Msg)
+	resp.SetQuestion(zone, dns.TypeDNSKEY)
+	resp.Response = true
+	resp.Answer = append(append([]dns.RR(nil), keys...), signRRSetRes(t, ksk, priv, keys))
+
+	ctx, ledger := middleware.EnsureRecursionWork(context.Background(), dsWorkPolicy(8, 8))
+	ok, err := (&Resolver{}).verifyDNSSEC(ctx, zone, zone, resp, []dns.RR{ds})
+	if ok || err == nil {
+		t.Fatalf("verifyDNSSEC with a short DS digest = (%v, %v), want a failure", ok, err)
+	}
+	if got := ledger.Snapshot().DSDigests; got != 0 {
+		t.Fatalf("DS digests = %d, want 0", got)
 	}
 }
 
