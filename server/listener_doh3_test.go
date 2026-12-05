@@ -165,7 +165,11 @@ func TestDoH3RequestCap(t *testing.T) {
 		}
 		first <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("the first request ended before its handler ran: %v", err)
+	}
 
 	before := dohHTTPErrors("503")
 	resp, err := c.Get("https://" + addr + "/")
@@ -271,7 +275,11 @@ func TestDoH3ShutdownRefusesNewConnections(t *testing.T) {
 		}
 		first <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-first:
+		t.Fatalf("the first request ended before its handler ran: %v", err)
+	}
 
 	shut := make(chan error, 1)
 	go func() { shut <- d.Shutdown(context.Background()) }()
