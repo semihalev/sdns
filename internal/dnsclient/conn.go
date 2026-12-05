@@ -66,16 +66,35 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 	if _, ok := co.Conn.(net.PacketConn); ok {
 		// UDP: a connected socket can still surface a stray or late
 		// datagram, a reply to an earlier query that already timed out,
-		// or a packet spoofed from the peer address. Skip mismatched IDs
-		// and keep reading until the matching response or the read
-		// deadline, matching miekg/dns.Client so a single stray packet
-		// can't fail a healthy upstream. The caller's read deadline bounds
-		// the loop.
+		// or a packet spoofed from the peer address. Skip every datagram
+		// that is not the answer, a runt, one that fails to unpack, a
+		// query (QR clear), a mismatched ID, opcode or question, and keep
+		// reading until the matching response or the read deadline, so
+		// one injected packet can't fail a healthy upstream. The caller's
+		// read deadline bounds the loop.
+		var mismatched *dns.Msg
 		for {
 			r, err = co.ReadMsg()
-			if err != nil || r.Id == m.Id {
+			if err == nil {
+				if r.Id != m.Id || !r.Response || r.Opcode != m.Opcode {
+					continue
+				}
+				if !answersQuestion(m, r) {
+					mismatched = r
+					continue
+				}
 				break
 			}
+			if r == nil && !errors.Is(err, dns.ErrShortRead) {
+				// The socket itself failed: deadline, refused, closed.
+				break
+			}
+			// A datagram that does not parse.
+		}
+		if err != nil && mismatched != nil {
+			// The only reply with our ID asked something else; report
+			// that rather than a bare timeout, it is the security signal.
+			r, err = mismatched, ErrQuestion
 		}
 	} else {
 		// TCP/TLS is a stream with a single in-flight response, so a
@@ -84,14 +103,28 @@ func (co *Conn) Exchange(m *dns.Msg) (r *dns.Msg, rtt time.Duration, err error) 
 		if err == nil && r.Id != m.Id {
 			err = dns.ErrId
 		}
-	}
-	if err == nil && len(m.Question) > 0 && !QuestionMatches(m.Question[0], r.Question) {
-		err = ErrQuestion
+		if err == nil && !answersQuestion(m, r) {
+			err = ErrQuestion
+		}
 	}
 
 	rtt = time.Since(t)
 
 	return r, rtt, err
+}
+
+// answersQuestion reports whether r may be taken as the reply to req.
+// Besides a matching question it accepts a bare FORMERR: a responder
+// that cannot parse the query (no EDNS support, or a middlebox in front
+// of it) has no question to echo (RFC 6891 §7). It carries no records,
+// so it cannot plant a cache entry (#469), and the resolver needs it to
+// retry without EDNS.
+func answersQuestion(req, r *dns.Msg) bool {
+	if len(req.Question) == 0 || QuestionMatches(req.Question[0], r.Question) {
+		return true
+	}
+	return r.Rcode == dns.RcodeFormatError && len(r.Question) == 0 &&
+		len(r.Answer) == 0 && len(r.Ns) == 0 && len(r.Extra) == 0
 }
 
 // QuestionMatches reports whether the response's question section
