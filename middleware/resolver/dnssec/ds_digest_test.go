@@ -13,6 +13,12 @@ import (
 	"github.com/miekg/dns"
 )
 
+// dsDigestMatches reports whether key hashes to want under digestType.
+func dsDigestMatches(key *dns.DNSKEY, digestType uint8, want []byte) bool {
+	got := dsDigest(key, digestType)
+	return got != nil && bytes.Equal(got, want)
+}
+
 // dsDigestTestKeys returns keys spanning the algorithms and key sizes a
 // resolver meets, including a revoked and a zone-signing key: the digest is
 // over the flags, so those are distinct inputs rather than cosmetic ones.
@@ -239,10 +245,8 @@ func oversizedKey(algorithm uint8) *dns.DNSKEY {
 // length, deciding it after decoding pays for the very thing being refused.
 func TestDSDigestRefusesOversizedBeforeDecoding(t *testing.T) {
 	key := oversizedKey(dns.RSASHA256)
-	want := make([]byte, sha256.Size)
-
 	allocs := testing.AllocsPerRun(100, func() {
-		if dsDigestMatches(key, dns.SHA256, want) {
+		if dsDigest(key, dns.SHA256) != nil {
 			t.Fatal("accepted an oversized key")
 		}
 	})

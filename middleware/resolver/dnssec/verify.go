@@ -8,6 +8,7 @@
 package dnssec
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"slices"
@@ -127,6 +128,10 @@ func verifyDSWithWork(
 	// that signs the DNSKEY RRset. A key already matched is not digested
 	// again for another DS (the SHA-1 and SHA-256 DS of one key).
 	matched := make(map[uint16][]*dns.DNSKEY)
+	// Two DS records of one type may share a tag, one for each of two
+	// keys. A key measured against the first is compared to the second
+	// from the digest it already has, without spending the budget again.
+	var digests map[dsDigestKey][]byte
 	for _, parentDS := range dsRecords {
 		if !IsSupportedDS(parentDS) {
 			continue
@@ -166,18 +171,26 @@ func verifyDSWithWork(
 			if slices.Contains(matched[parentDS.KeyTag], ksk) {
 				continue
 			}
-			if work != nil {
-				if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
-					return nil, false, wrapWorkError(err)
+			id := dsDigestKey{key: ksk, digestType: parentDS.DigestType}
+			got, seen := digests[id]
+			if !seen {
+				if work != nil {
+					if err := work.CheckDNSKEYCandidate(candidateUsed); err != nil {
+						return nil, false, wrapWorkError(err)
+					}
 				}
+				var err error
+				got, err = runDSDigest(work, ksk, parentDS.DigestType)
+				if err != nil {
+					return nil, false, err
+				}
+				candidateUsed++
+				if digests == nil {
+					digests = make(map[dsDigestKey][]byte)
+				}
+				digests[id] = got
 			}
-
-			ok, err := runDSDigestMatch(work, ksk, parentDS.DigestType, wantDigest)
-			if err != nil {
-				return nil, false, err
-			}
-			candidateUsed++
-			if ok {
+			if got != nil && bytes.Equal(got, wantDigest) {
 				matched[parentDS.KeyTag] = append(matched[parentDS.KeyTag], ksk)
 				if !all {
 					return matched, false, nil
@@ -343,24 +356,27 @@ func beginDSDigest(work DSDigestWork) (func(), error) {
 	return release, nil
 }
 
-// runDSDigestMatch charges the request tree for one DS digest and reports
-// whether key hashes to want. The comparison happens on the digest bytes
-// rather than through a dns.DS: the record, its hexadecimal digest and the
-// two oversized buffers behind them exist only to be compared and dropped.
-func runDSDigestMatch(
-	work DSDigestWork,
-	key *dns.DNSKEY,
-	digestType uint8,
-	want []byte,
-) (bool, error) {
+// runDSDigest charges the request tree for one DS digest and returns key's
+// digest under digestType, nil when there is none. The comparison happens
+// on the digest bytes rather than through a dns.DS: the record, its
+// hexadecimal digest and the two oversized buffers behind them exist only
+// to be compared and dropped.
+func runDSDigest(work DSDigestWork, key *dns.DNSKEY, digestType uint8) ([]byte, error) {
 	release, err := beginDSDigest(work)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if release != nil {
 		defer release()
 	}
-	return dsDigestMatches(key, digestType, want), nil
+	return dsDigest(key, digestType), nil
+}
+
+// dsDigestKey names one digest of one key, so a key is hashed once per
+// digest type however many DS records of that type carry its tag.
+type dsDigestKey struct {
+	key        *dns.DNSKEY
+	digestType uint8
 }
 
 // VerifyRRSIG validates that every in-zone RRset in msg is covered by at

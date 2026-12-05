@@ -232,8 +232,7 @@ func TestVerifyDNSSECMixedCaseDNSKEYQuestion(t *testing.T) {
 // the chain costs the one digest of the key that signs.
 func TestVerifyDNSSECRolloverDigestsOnlyTheSigningKSK(t *testing.T) {
 	zone := "example.test."
-	oldKSK, oldPriv := makeZoneKeyRes(t, zone)
-	newKSK, _ := makeZoneKeyRes(t, zone)
+	oldKSK, oldPriv, newKSK, _ := orderedKSKs(t, zone)
 	parentDS := []dns.RR{oldKSK.ToDS(dns.SHA256), newKSK.ToDS(dns.SHA256)}
 	keys := []dns.RR{oldKSK, newKSK}
 
@@ -266,8 +265,7 @@ func TestVerifyDNSSECRolloverDigestsOnlyTheSigningKSK(t *testing.T) {
 // signature check, as with a single KSK.
 func TestVerifyDNSSECDoubleSignedRolloverStopsAtFirstProof(t *testing.T) {
 	zone := "example.test."
-	oldKSK, oldPriv := makeZoneKeyRes(t, zone)
-	newKSK, newPriv := makeZoneKeyRes(t, zone)
+	oldKSK, oldPriv, newKSK, newPriv := orderedKSKs(t, zone)
 	parentDS := []dns.RR{oldKSK.ToDS(dns.SHA256), newKSK.ToDS(dns.SHA256)}
 	keys := []dns.RR{oldKSK, newKSK}
 
@@ -389,8 +387,9 @@ func TestVerifyDNSSECRRsetSignatureLimitSpansKeys(t *testing.T) {
 // Two KSKs may share a tag (RFC 4034 Appendix B.1). Each is matched to
 // the DS on its own and its signature tried at once, so when the first
 // proves the RRset the second is never digested. The keys are drawn
-// until the first key tried (the lower public key) also has the first
-// DS and the first signature, the order in which one digest suffices.
+// until the first key tried (the lower public key) has the first
+// signature but the second DS: its digest, found wanting against the
+// first DS, is compared to the second without hashing the key again.
 func TestVerifyDNSSECSameTagKSKsStopAtFirstProof(t *testing.T) {
 	zone := "example.test."
 	var (
@@ -418,7 +417,7 @@ func TestVerifyDNSSECSameTagKSKsStopAtFirstProof(t *testing.T) {
 			first, second = second, first
 		}
 		dsFirst, dsSecond := first.ToDS(dns.SHA256), second.ToDS(dns.SHA256)
-		if dsFirst.Digest > dsSecond.Digest {
+		if dsFirst.Digest < dsSecond.Digest {
 			continue
 		}
 		keys = []dns.RR{first, second}
