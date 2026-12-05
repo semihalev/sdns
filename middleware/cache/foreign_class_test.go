@@ -90,7 +90,9 @@ func TestForeignClassRecordsAreDropped(t *testing.T) {
 
 // The class filter runs on a truncated reply passed through too, and its
 // filtered copy of a request-local SERVFAIL keeps the request-local mark,
-// so the failure stays out of the shared RFC 9520 cache.
+// so the failure stays out of the shared RFC 9520 cache, and its copy of a
+// validation SERVFAIL keeps the validation mark, so failover does not
+// replace the verdict and the cache records it as one.
 func TestForeignClassFilterKeepsTCAndRequestLocalMark(t *testing.T) {
 	chRR := func(name string) dns.RR {
 		return &dns.A{
@@ -157,6 +159,58 @@ func TestForeignClassFilterKeepsTCAndRequestLocalMark(t *testing.T) {
 			t.Fatalf("a request-local failure entered the shared cache: %#v", hit)
 		}
 	})
+
+	t.Run("validation SERVFAIL", func(t *testing.T) {
+		c := New(&config.Config{CacheSize: 1024, Expire: 300})
+		defer c.Stop()
+		verdict := false
+		req := new(dns.Msg)
+		req.SetQuestion("bogus.test.", dns.TypeA)
+		w := mock.NewWriter("udp", "127.0.0.1:0")
+		chain := middleware.NewChain([]middleware.Handler{
+			middleware.HandlerFunc(func(ctx context.Context, ch *middleware.Chain) {
+				ch.Writer = &verdictWriter{ResponseWriter: ch.Writer, ctx: ctx, verdict: &verdict}
+				ch.Next(ctx)
+			}),
+			c,
+			middleware.HandlerFunc(func(ctx context.Context, ch *middleware.Chain) {
+				resp := new(dns.Msg)
+				resp.SetRcode(ch.Request.Msg(), dns.RcodeServerFailure)
+				resp.Ns = []dns.RR{chRR("bogus.test.")}
+				middleware.MarkValidationFailureResponse(ctx, resp)
+				_ = ch.Writer.WriteMsg(resp)
+				ch.Cancel()
+			}),
+		})
+		chain.Reset(w, req)
+		chain.Next(context.Background())
+		if !w.Written() {
+			t.Fatal("no reply written")
+		}
+		if got := w.Msg(); got.Rcode != dns.RcodeServerFailure || len(got.Ns) != 0 {
+			t.Fatalf("reply rcode %d authority %v, want SERVFAIL without the CH record", got.Rcode, got.Ns)
+		}
+		if !verdict {
+			t.Fatal("the filtered reply lost the validation failure mark on its way out")
+		}
+		hit, cached := c.store.LookupFailure(req, netip.Prefix{})
+		if !cached || hit.Provenance != FailureProvenanceValidation {
+			t.Fatalf("failure cache entry %#v (cached %v), want validation provenance", hit, cached)
+		}
+	})
+}
+
+// verdictWriter records whether the reply it passes on carries the
+// validation failure mark, as the failover wrapper reads it.
+type verdictWriter struct {
+	middleware.ResponseWriter
+	ctx     context.Context
+	verdict *bool
+}
+
+func (w *verdictWriter) WriteMsg(m *dns.Msg) error {
+	*w.verdict = middleware.IsValidationFailureResponse(w.ctx, m)
+	return w.ResponseWriter.WriteMsg(m)
 }
 
 // A prefetch refresh and the resolver's own store write reach the Store

@@ -1985,10 +1985,14 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 	// Before anything reads the records, a truncated reply passed through
 	// included: a CNAME of another class must not be chased, nor a record
 	// of another class stored under this key or sent to the client. The
-	// copy keeps a request-local failure mark the original carried.
+	// copy keeps the request-local failure and validation failure marks
+	// the original carried.
 	if filtered := dropForeignClass(res); filtered != res {
 		if err := middleware.RequestLocalFailureForResponse(ctx, res); err != nil {
 			middleware.MarkRequestLocalFailureResponse(ctx, filtered, err)
+		}
+		if middleware.IsValidationFailureResponse(ctx, res) {
+			middleware.MarkValidationFailureResponse(ctx, filtered)
 		}
 		res = filtered
 	}
