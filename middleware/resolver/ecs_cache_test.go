@@ -8,11 +8,78 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/config"
+	"github.com/semihalev/sdns/internal/authority"
 	"github.com/semihalev/sdns/internal/mock"
 	"github.com/semihalev/sdns/middleware"
 	answercache "github.com/semihalev/sdns/middleware/cache"
 	"github.com/semihalev/sdns/middleware/edns"
 )
+
+func TestRecursiveExchangeValidatesECS(t *testing.T) {
+	sent := dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.IPv4(198, 51, 100, 0)}
+	const name = "answer.ecs.test."
+	for _, tc := range []struct {
+		name          string
+		response      *dns.EDNS0_SUBNET
+		formerr       bool
+		wantRejection bool
+	}{
+		{name: "without ECS"},
+		{name: "matching global scope", response: &sent},
+		{name: "wrong family", response: &dns.EDNS0_SUBNET{Family: 2, SourceNetmask: 24, Address: net.ParseIP("2001:d00::")}, wantRejection: true},
+		{name: "wrong source", response: &dns.EDNS0_SUBNET{Family: 1, SourceNetmask: 16, Address: sent.Address}, wantRejection: true},
+		{name: "wrong address", response: &dns.EDNS0_SUBNET{Family: 1, SourceNetmask: 24, Address: net.IPv4(203, 0, 113, 0)}, wantRejection: true},
+		{name: "unsolicited ECS after FORMERR", response: &sent, formerr: true, wantRejection: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ready := make(chan struct{})
+			upstream := &dns.Server{
+				PacketConn: pc, NotifyStartedFunc: func() { close(ready) },
+				Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+					m := new(dns.Msg).SetReply(req)
+					m.Authoritative = true
+					if tc.formerr && req.IsEdns0() != nil {
+						m.Rcode = dns.RcodeFormatError
+					} else {
+						m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120}, A: net.IPv4(192, 0, 2, 11)}}
+						if tc.response != nil {
+							m.SetEdns0(1232, false).IsEdns0().Option = []dns.EDNS0{tc.response}
+						}
+					}
+					_ = w.WriteMsg(m)
+				}),
+			}
+			go func() { _ = upstream.ActivateAndServe() }()
+			<-ready
+			t.Cleanup(func() { _ = upstream.Shutdown() })
+
+			req := new(dns.Msg).SetQuestion(name, dns.TypeA).SetEdns0(1232, false)
+			req.IsEdns0().Option = []dns.EDNS0{&sent}
+			server := authority.NewServer(pc.LocalAddr().String(), authority.IPv4)
+			r := probeResolver(0)
+			resp, err := r.exchange(t.Context(), new(resolveState), nil, "udp", req.Copy(), server, 0)
+			if !tc.wantRejection {
+				if err != nil || resp == nil || len(resp.Answer) != 1 {
+					t.Fatalf("expected valid authority answer, got %v, %v", resp, err)
+				}
+				return
+			}
+			if err == nil || resp != nil {
+				t.Fatalf("expected ECS response to be discarded, got %v, %v", resp, err)
+			}
+			good, hits := countingUpstream(t, true)
+			servers := &authority.Servers{Zone: "ecs.test.", List: []*authority.Server{server, authority.NewServer(good, authority.IPv4)}}
+			resp, err = r.lookup(t.Context(), new(resolveState), req, servers)
+			if err != nil || resp == nil || len(resp.Answer) != 1 || hits.Load() != 1 || resp.IsEdns0() != nil {
+				t.Fatalf("expected ECS-less answer from alternate authority, got %v, %v (alternate hits: %d)", resp, err, hits.Load())
+			}
+		})
+	}
+}
 
 func TestRecursiveECSCacheScope(t *testing.T) {
 	for _, tc := range []struct {

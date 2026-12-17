@@ -2497,6 +2497,14 @@ func (r *Resolver) exchange(ctx context.Context, rs *resolveState, interrupts *I
 		return nil, err
 	}
 
+	// RFC 7871 §7.3: discard a response with mismatched ECS. Compare
+	// against this exchange's request, including after a retry without EDNS.
+	if resp != nil && !validResponseECS(req.IsEdns0(), resp.IsEdns0()) {
+		ReleaseConn(co)
+		err = errMismatchedECS
+		return nil, err
+	}
+
 	// Handle connection pooling
 	if proto == "tcp" && r.tcpPool != nil && r.cfg.TCPKeepalive && (isRoot || isTLD) {
 		// Return connection to pool
@@ -3943,16 +3951,36 @@ func answerOPT(query, reply *dns.OPT) *dns.OPT {
 		if !ok || scoped.SourceScope == 0 {
 			continue
 		}
-		for _, original := range query.Option {
-			sent, ok := original.(*dns.EDNS0_SUBNET)
-			if ok && scoped.Family == sent.Family && scoped.SourceNetmask == sent.SourceNetmask && scoped.Address.Equal(sent.Address) {
-				subnet := *sent
-				subnet.SourceScope = scoped.SourceScope
-				return &dns.OPT{Hdr: query.Hdr, Option: []dns.EDNS0{&subnet}}
-			}
+		if sent := matchingQueryECS(query, scoped); sent != nil {
+			subnet := *sent
+			subnet.SourceScope = scoped.SourceScope
+			return &dns.OPT{Hdr: query.Hdr, Option: []dns.EDNS0{&subnet}}
 		}
 	}
 	return query
+}
+
+func validResponseECS(query, reply *dns.OPT) bool {
+	if reply != nil {
+		for _, option := range reply.Option {
+			if subnet, ok := option.(*dns.EDNS0_SUBNET); ok && matchingQueryECS(query, subnet) == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func matchingQueryECS(query *dns.OPT, subnet *dns.EDNS0_SUBNET) *dns.EDNS0_SUBNET {
+	if query != nil {
+		for _, option := range query.Option {
+			if sent, ok := option.(*dns.EDNS0_SUBNET); ok && subnet.Family == sent.Family &&
+				subnet.SourceNetmask == sent.SourceNetmask && subnet.Address.Equal(sent.Address) {
+				return sent
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Resolver) equalServers(s1, s2 *authority.Servers) bool {
