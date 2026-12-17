@@ -624,13 +624,14 @@ func (s *Store) SetFromResponseWithCut(resp *dns.Msg, keyCD bool, cut lease.Leas
 		netip.Prefix{},
 		cut,
 		keyCD,
+		staleRefresh{},
 	)
 }
 
 // SetFromResponseWithKey is the pre-keyed form of SetFromResponse,
 // used by ResponseWriter.WriteMsg, which has the key already.
 func (s *Store) SetFromResponseWithKey(key uint64, resp *dns.Msg, cut lease.Lease) {
-	s.setFromResponseWithKey(key, resp, netip.Prefix{}, cut, resp.CheckingDisabled)
+	s.setFromResponseWithKey(key, resp, netip.Prefix{}, cut, resp.CheckingDisabled, staleRefresh{})
 }
 
 // SetFromResponseScoped is SetFromResponseWithKey for entries that
@@ -641,10 +642,19 @@ func (s *Store) SetFromResponseWithKey(key uint64, resp *dns.Msg, cut lease.Leas
 // has no client IP to derive ECS from, so refreshing a scoped entry would
 // lose its scope and store the wrong-audience answer.
 func (s *Store) SetFromResponseScoped(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease) {
-	s.setFromResponseWithKey(key, resp, scope, cut, resp.CheckingDisabled)
+	s.setFromResponseWithKey(key, resp, scope, cut, resp.CheckingDisabled, staleRefresh{})
 }
 
-func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool) {
+type staleGeneration struct {
+	key   uint64
+	entry *CacheEntry
+}
+
+type staleRefresh struct {
+	shared, scoped staleGeneration
+}
+
+func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool, stale staleRefresh) {
 	// Direct writers (the resolver's own store, a prefetch) skip
 	// ResponseWriter.WriteMsg, so the class rule is applied here too.
 	resp = dropForeignClass(resp)
@@ -702,6 +712,14 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 		if ttl > 0 {
 			if entry := newEntry(filtered, ttl); entry != nil {
 				s.positive.setAt(key, entry, now)
+			}
+		} else if mt == dnsutil.TypeSuccess && msgTTL == 0 {
+			// A zero-TTL success refreshes the audience without storing a
+			// replacement (RFC 8767 §4). The old and new scopes may differ,
+			// so retire the observed generation under its original key.
+			s.retireRefreshedGeneration(stale.scoped, resp.Question[0], keyCD)
+			if !scoped {
+				s.retireRefreshedGeneration(stale.shared, resp.Question[0], keyCD)
 			}
 		}
 		// A scoped write has no source prefix here (only its already-hashed
@@ -800,6 +818,12 @@ func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg
 // still the entry under key; a newer entry there is left alone.
 func (s *Store) retireIfCurrent(key uint64, expected *CacheEntry) bool {
 	return s.positive.cache.CompareAndDelete(key, expected)
+}
+
+func (s *Store) retireRefreshedGeneration(stale staleGeneration, q dns.Question, cd bool) {
+	if stale.entry != nil && entryMatchesKey(stale.entry, CacheKey{Question: q, CD: cd, Scope: stale.entry.scopeKey()}) {
+		s.retireIfCurrent(stale.key, stale.entry)
+	}
 }
 
 // SetEntryWithKey replaces a stored entry directly. Used by

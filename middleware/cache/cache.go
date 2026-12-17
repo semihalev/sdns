@@ -801,6 +801,17 @@ func (c *Cache) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 	rw.meta = meta
 	rw.internal = internal
 	rw.proved = ch.SourceProved()
+	// Capture the old generation before resolution so an uncacheable
+	// success cannot retire an entry that was installed concurrently.
+	if c.config.ServeStale {
+		now := time.Now()
+		if entry, ok := c.store.lookupRetainedPositiveVerified(cacheKey, CacheKey{Question: q, CD: requestCD}); ok && entry.remaining(now) <= 0 {
+			rw.stale.shared = staleGeneration{cacheKey, entry}
+		}
+		if entry, key, _ := c.scopedLookup(q, requestCD, clientScope); entry != nil && entry.remaining(now) <= 0 {
+			rw.stale.scoped = staleGeneration{key, entry}
+		}
+	}
 	ch.Writer = rw
 	defer func() {
 		ch.Writer = w
@@ -812,6 +823,7 @@ func (c *Cache) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 		rw.requestTreeBypassesSharedDenial = false
 		rw.denialMissWitness = nil
 		rw.meta = nil
+		rw.stale = staleRefresh{}
 		rw.internal = false
 		rw.proved = false
 		c.writerPool.Put(rw)
@@ -1945,6 +1957,7 @@ type ResponseWriter struct {
 	// that's how pre-Stage-2 traffic and SCOPE=0 responses keep
 	// the same cache shape they had before.
 	clientScope netip.Prefix
+	stale       staleRefresh
 	// denialMissWitness is the miss witness captured at the denial rung
 	// (see denial_proof_witness.go), carried to the failure record a
 	// SERVFAIL write-back files. Nil when the tree bypassed the rung.
@@ -2084,21 +2097,14 @@ func (w *ResponseWriter) WriteMsg(res *dns.Msg) error {
 		}
 	}
 
+	var scope netip.Prefix
 	if w.clientScope.IsValid() {
 		if respScope, ok := ecs.ReadResponseScope(res); ok {
-			clamped := w.cache.ecsPolicy.ClampScope(respScope, w.clientScope)
-			scopedKey := CacheKey{Question: q, CD: res.CheckingDisabled, Scope: clamped}.Hash()
-			w.cache.store.SetFromResponseScoped(scopedKey, res, clamped, cut)
-		} else {
-			// No SCOPE in response (or SCOPE=0): authority says
-			// "global"; cache shared so future non-ECS clients hit.
-			key := CacheKey{Question: q, CD: res.CheckingDisabled}.Hash()
-			w.cache.store.SetFromResponseWithKey(key, res, cut)
+			scope = w.cache.ecsPolicy.ClampScope(respScope, w.clientScope)
 		}
-	} else {
-		key := CacheKey{Question: q, CD: res.CheckingDisabled}.Hash()
-		w.cache.store.SetFromResponseWithKey(key, res, cut)
 	}
+	key := CacheKey{Question: q, CD: res.CheckingDisabled, Scope: scope}.Hash()
+	w.cache.store.setFromResponseWithKey(key, res, scope, cut, res.CheckingDisabled, w.stale)
 	// This is the final downstream response observed by the cache wrapper.
 	// A useful answer here means resolver/failover/forwarder recovery really
 	// reached the client path, so both exact and covering zone backoff can
