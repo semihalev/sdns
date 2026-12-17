@@ -326,6 +326,20 @@ func (f *Forwarder) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 		clientID := req.Id
 		req.Id = dns.Id()
 		resp, _, err := client.Exchange(ctx, req, server.Addr)
+		if err == nil && resp.Rcode == dns.RcodeRefused {
+			if retry := addresslessECSQuery(req); retry != nil {
+				// Keep the original diagnostic if this retry fails too.
+				if failureResponse == nil {
+					resp.Id = clientID
+					resp.CheckingDisabled = clientCD
+					failureResponse = resp
+				}
+				for retry.Id == req.Id {
+					retry.Id = dns.Id()
+				}
+				resp, _, err = client.Exchange(ctx, retry, server.Addr)
+			}
+		}
 		req.Id = clientID
 		if err != nil {
 			if errors.Is(err, middleware.ErrResolutionAttemptLimit) {
@@ -438,6 +452,29 @@ func (f *Forwarder) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 		return
 	}
 	ch.CancelWithRcode(dns.RcodeServerFailure, true)
+}
+
+// RFC 7871 §7.1.3: REFUSED on an ECS query carrying address bits must
+// be retried without those bits. /0 retains the opt-out and other EDNS options.
+func addresslessECSQuery(req *dns.Msg) *dns.Msg {
+	opt := req.IsEdns0()
+	if opt == nil {
+		return nil
+	}
+	var retry *dns.Msg
+	for i, option := range opt.Option {
+		sub, ok := option.(*dns.EDNS0_SUBNET)
+		if !ok || sub.SourceNetmask == 0 {
+			continue
+		}
+		if retry == nil {
+			retry = req.Copy()
+		}
+		sub = retry.IsEdns0().Option[i].(*dns.EDNS0_SUBNET)
+		sub.SourceNetmask = 0 // miekg/dns encodes no address bytes for /0.
+		sub.SourceScope = 0
+	}
+	return retry
 }
 
 const name = "forwarder"

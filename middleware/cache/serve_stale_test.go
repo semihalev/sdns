@@ -117,6 +117,113 @@ func servfailHandler(calls *int) middleware.Handler {
 	})
 }
 
+func TestZeroTTLRefreshRetiresStaleAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		newGeneration bool
+	}{
+		{name: "retire old answer"},
+		{name: "keep concurrent write", newGeneration: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(&config.Config{CacheSize: 1024, ServeStale: true})
+			t.Cleanup(c.Stop)
+			req := new(dns.Msg).SetQuestion("zero.example.", dns.TypeA)
+			seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.44"), netip.Prefix{}, time.Second, time.Hour)
+			zero := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
+				if tc.newGeneration {
+					// A different request completed while this one was upstream.
+					c.store.SetFromResponse(staleTestAnswer(req, "192.0.2.46"), false, time.Time{})
+				}
+				resp := staleTestAnswer(ch.Request.Msg(), "192.0.2.45")
+				resp.Answer[0].Header().Ttl = 0
+				resp.Authoritative = true
+				_ = ch.Writer.WriteMsg(resp)
+				ch.Cancel()
+			})
+			resp := runStaleQuery(t, c, req.Copy(), zero, t.Context())
+			if answerA(resp) != "192.0.2.45" || resp.Answer[0].Header().Ttl != 0 {
+				t.Fatalf("expected the current zero-TTL answer, got %v", resp)
+			}
+
+			calls := 0
+			resp = runStaleQuery(t, c, req.Copy(), servfailHandler(&calls), t.Context())
+			if tc.newGeneration {
+				if answerA(resp) != "192.0.2.46" || calls != 0 {
+					t.Fatalf("expected the newer cache generation, got %v, upstream calls %d", resp, calls)
+				}
+			} else if resp.Rcode != dns.RcodeServerFailure || calls != 1 {
+				t.Fatalf("expected SERVFAIL after a successful refresh, got %v, upstream calls %d", resp, calls)
+			}
+		})
+	}
+}
+
+func TestZeroTTLRefreshRetiresOriginalECSScope(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		scope         uint8
+		newGeneration bool
+	}{
+		{name: "narrower scope", scope: 24},
+		{name: "global scope", scope: 0},
+		{name: "keep concurrent scoped write", scope: 24, newGeneration: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(&config.Config{CacheSize: 1024, ServeStale: true, ECS: config.ECSConfig{Enabled: true}})
+			t.Cleanup(c.Stop)
+			req := new(dns.Msg).SetQuestion("zero-scope.example.", dns.TypeA).SetEdns0(1232, false)
+			sub := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: netip.MustParseAddr("198.51.100.0").AsSlice()}
+			req.IsEdns0().Option = []dns.EDNS0{sub}
+			oldScope := netip.MustParsePrefix("198.51.96.0/20")
+			seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.44"), oldScope, time.Second, time.Hour)
+			wideScope := netip.MustParsePrefix("198.51.0.0/16")
+			seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.43"), wideScope, time.Second, time.Hour)
+			otherScope := netip.MustParsePrefix("203.0.113.0/24")
+			other := seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.40"), otherScope, time.Second, time.Hour)
+			cdAnswer := staleTestAnswer(req, "192.0.2.41")
+			cdAnswer.CheckingDisabled = true
+			otherCD := seedStaleEntry(t, c, cdAnswer, oldScope, time.Second, time.Hour)
+			zero := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
+				if tc.newGeneration {
+					key := CacheKey{Question: req.Question[0], Scope: oldScope}.Hash()
+					c.store.SetFromResponseScoped(key, staleTestAnswer(req, "192.0.2.46"), oldScope, lease.Lease{})
+				}
+				resp := staleTestAnswer(ch.Request.Msg(), "192.0.2.45")
+				resp.Answer[0].Header().Ttl = 0
+				resp.Authoritative = true
+				resSub := *sub
+				resSub.SourceScope = tc.scope
+				resp.SetEdns0(1232, false).IsEdns0().Option = []dns.EDNS0{&resSub}
+				_ = ch.Writer.WriteMsg(resp)
+				ch.Cancel()
+			})
+			if got := answerA(runStaleQuery(t, c, req.Copy(), zero, t.Context())); got != "192.0.2.45" {
+				t.Fatalf("expected current zero-TTL answer, got %q", got)
+			}
+			q := req.Question[0]
+			if _, ok := c.store.LookupByKey(CacheKey{Question: q, Scope: wideScope}.Hash()); ok {
+				t.Fatal("matching /16 fallback survived")
+			}
+			if got, _ := c.store.LookupByKey(CacheKey{Question: q, Scope: otherScope}.Hash()); got != other {
+				t.Fatal("unrelated ECS audience was removed")
+			}
+			if got, _ := c.store.LookupByKey(CacheKey{Question: q, CD: true, Scope: oldScope}.Hash()); got != otherCD {
+				t.Fatal("unrelated CD partition was removed")
+			}
+			calls := 0
+			resp := runStaleQuery(t, c, req.Copy(), servfailHandler(&calls), t.Context())
+			if tc.newGeneration {
+				if answerA(resp) != "192.0.2.46" || calls != 0 {
+					t.Fatalf("expected the newer scoped generation, got %v, upstream calls %d", resp, calls)
+				}
+			} else if resp.Rcode != dns.RcodeServerFailure || calls != 1 {
+				t.Fatalf("old /20 survived the zero-TTL refresh: reply %v, upstream calls %d", resp, calls)
+			}
+		})
+	}
+}
+
 func TestServeStaleOnFreshSERVFAIL(t *testing.T) {
 	c := New(&config.Config{CacheSize: 1024, ServeStale: true})
 	defer c.Stop()
@@ -521,11 +628,10 @@ func TestServeStaleRejectsOriginallyZeroTTL(t *testing.T) {
 		targetReq.SetQuestion(targetName, dns.TypeA)
 		target := staleTestAnswer(targetReq, "192.0.2.75")
 		target.Answer[0].Header().Ttl = 0
-		c.store.SetFromResponse(target, false, time.Time{})
 		targetKey := CacheKey{Question: targetReq.Question[0]}.Hash()
-		if entry, ok := c.store.LookupByKey(targetKey); !ok || entry.remaining(time.Now()) <= 0 {
-			t.Fatal("zero-TTL target was not admitted under the existing minimum TTL floor")
-		}
+		// Seed a legacy entry to exercise the stale guard independently of
+		// the admission check that now rejects zero-TTL answers.
+		c.positive.Set(targetKey, NewCacheEntry(target, minTTL, 0))
 		targetCalls := 0
 		c.SetQueryer(&internalQueryer{handlers: []middleware.Handler{c, servfailHandler(&targetCalls)}})
 

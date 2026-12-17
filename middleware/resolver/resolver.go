@@ -666,6 +666,27 @@ func (r *Resolver) groupLookup(ctx context.Context, rs *resolveState, req *dns.M
 	key := strconv.FormatUint(cache.Key(q), 10) + "|" + servers.Zone +
 		"|" + string(cd) + "|" + strconv.FormatUint(servers.Fingerprint(), 10)
 
+	// ECS can change the upstream answer. Key by the wire prefix rather
+	// than the full address, so host bits don't split equivalent lookups.
+	if opt := req.IsEdns0(); opt != nil {
+		for _, option := range opt.Option {
+			sub, ok := option.(*dns.EDNS0_SUBNET)
+			if !ok {
+				continue
+			}
+			var prefix net.IP
+			switch sub.Family {
+			case 1:
+				prefix = sub.Address.To4().Mask(net.CIDRMask(int(sub.SourceNetmask), 32))
+			case 2:
+				if len(sub.Address) == net.IPv6len {
+					prefix = sub.Address.Mask(net.CIDRMask(int(sub.SourceNetmask), 128))
+				}
+			}
+			key += fmt.Sprintf("|ecs:%d:%d:%d:%x", sub.Family, sub.SourceNetmask, sub.SourceScope, []byte(prefix))
+		}
+	}
+
 	// The leader closure can outlive this caller: TimedDoChan returns on this
 	// caller's timeout/cancel while the shared generation remains registered
 	// until its closure finishes (or bounded stuck cleanup retires it). After

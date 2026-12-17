@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"iter"
 	"net/netip"
 	"time"
 
@@ -31,6 +32,34 @@ func isStaleAliasChase(ctx context.Context) bool {
 	return active
 }
 
+// staleCandidates walks the cache audiences that roll down to the shared
+// answer. Both fallback and refresh invalidation use the same keys.
+func (c *Cache) staleCandidates(q dns.Question, cd bool, clientScope netip.Prefix) iter.Seq2[uint64, *CacheEntry] {
+	return func(yield func(uint64, *CacheEntry) bool) {
+		want := CacheKey{Question: q, CD: cd}
+		for bits := clientScope.Bits(); bits >= 1; bits-- {
+			scope, err := clientScope.Addr().Prefix(bits)
+			if err != nil {
+				continue
+			}
+			want.Scope = scope
+			key := want.Hash()
+			entry, ok := c.store.LookupByKeyVerified(key, want)
+			if !ok || !entry.matchesSource(clientScope) {
+				continue
+			}
+			if !yield(key, entry) {
+				return
+			}
+		}
+		want.Scope = netip.Prefix{}
+		key := want.Hash()
+		if entry, ok := c.store.lookupRetainedPositiveVerified(key, want); ok {
+			yield(key, entry)
+		}
+	}
+}
+
 // staleResponse applies the single RFC 8767 policy used by both failure
 // seams. Every applicable scoped key and then the shared key is checked for a
 // fresh entry before any stale answer is returned. Among stale candidates the
@@ -47,29 +76,8 @@ func (c *Cache) staleResponse(
 	}
 
 	now := time.Now()
-	q := req.Question[0]
 	candidates := make([]*CacheEntry, 0, 4)
-	if clientScope.IsValid() {
-		for bits := clientScope.Bits(); bits >= 1; bits-- {
-			scope, err := clientScope.Addr().Prefix(bits)
-			if err != nil {
-				continue
-			}
-			want := CacheKey{Question: q, CD: requestCD, Scope: scope}
-			entry, ok := c.store.LookupByKeyVerified(want.Hash(), want)
-			if !ok || !entry.matchesSource(clientScope) {
-				continue
-			}
-			if entry.remaining(now) > 0 {
-				return nil, nil
-			}
-			candidates = append(candidates, entry)
-		}
-	}
-
-	want := CacheKey{Question: q, CD: requestCD}
-	entry, ok := c.store.lookupRetainedPositiveVerified(want.Hash(), want)
-	if ok {
+	for _, entry := range c.staleCandidates(req.Question[0], requestCD, clientScope) {
 		if entry.remaining(now) > 0 {
 			return nil, nil
 		}

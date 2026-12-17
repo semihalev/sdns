@@ -385,6 +385,24 @@ func TestSnapshotRestoreAppliesTodaysLimits(t *testing.T) {
 	}
 }
 
+func TestSnapshotRestoreRejectsZeroTTLAnswer(t *testing.T) {
+	const name = "zero.test."
+	src := newSnapshotStore(t, 1024, time.Hour)
+	resp := snapAnswer(name, 0, "192.0.2.1")
+	key := CacheKey{Question: resp.Question[0]}.Hash()
+	// Seed a zero-TTL record with enough entry lifetime to get past the
+	// snapshot writer's minimum. Restore must see and refuse the record.
+	src.positive.Set(key, NewCacheEntry(resp, 15*time.Second, 0))
+	saved := time.Now()
+	data := saveSnapshot(t, src, snapshotRaw, saved)
+
+	dst := newSnapshotStore(t, 1024, time.Hour)
+	got, err := loadSnapshot(dst, data, saved)
+	if err != nil || got.loaded != 0 || got.refused != 1 || storedEntry(dst, name, false) != nil {
+		t.Fatalf("restored zero-TTL answer from an older snapshot: %+v, %v", got, err)
+	}
+}
+
 // The key is rebuilt from the answer's question and its CD partition, so
 // the two partitions of one name come back apart.
 func TestSnapshotKeepsTheCDPartition(t *testing.T) {
