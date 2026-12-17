@@ -3920,15 +3920,39 @@ func (r *Resolver) clearAdditional(req, resp *dns.Msg, extra ...bool) *dns.Msg {
 	shouldClearExtra := len(extra) == 0 || !extra[0]
 
 	if shouldClearExtra {
+		opt := answerOPT(req.IsEdns0(), resp.IsEdns0())
 		resp.Extra = []dns.RR{}
 
-		// Preserve EDNS0 if present
-		if opt := req.IsEdns0(); opt != nil {
+		if opt != nil {
 			resp.Extra = append(resp.Extra, opt)
 		}
 	}
 
 	return resp
+}
+
+// Keep the authority's ECS scope for the answer cache, without forwarding
+// its other EDNS options or changing the request's OPT. The client-facing
+// EDNS writer adds its own options and strips ECS after cache admission.
+func answerOPT(query, reply *dns.OPT) *dns.OPT {
+	if query == nil || reply == nil {
+		return query
+	}
+	for _, option := range reply.Option {
+		scoped, ok := option.(*dns.EDNS0_SUBNET)
+		if !ok || scoped.SourceScope == 0 {
+			continue
+		}
+		for _, original := range query.Option {
+			sent, ok := original.(*dns.EDNS0_SUBNET)
+			if ok && scoped.Family == sent.Family && scoped.SourceNetmask == sent.SourceNetmask && scoped.Address.Equal(sent.Address) {
+				subnet := *sent
+				subnet.SourceScope = scoped.SourceScope
+				return &dns.OPT{Hdr: query.Hdr, Option: []dns.EDNS0{&subnet}}
+			}
+		}
+	}
+	return query
 }
 
 func (r *Resolver) equalServers(s1, s2 *authority.Servers) bool {
