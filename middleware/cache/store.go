@@ -683,7 +683,7 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 	msgTTL := dnsutil.CalculateCacheTTLAt(filtered, mt, now)
 
 	var exactSource bool
-	if scope.IsValid() {
+	if scope.IsValid() && msgTTL > 0 {
 		_, source := ecs.ResponseScope(resp)
 		exactSource = source.IsValid()
 		// The policy cap may have broadened the key. An exact-source

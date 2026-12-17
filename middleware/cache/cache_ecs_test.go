@@ -459,6 +459,19 @@ func TestECSCache_StaleLongerScopeRequiresExactSource(t *testing.T) {
 		if resp, _ := c.staleResponse(t.Context(), other, false, netip.MustParsePrefix("198.51.0.0/24")); resp != nil {
 			t.Fatalf("/24 reused /16's stale answer: %v", resp)
 		}
+
+		zero := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
+			resp := reply(ch.Request.Msg(), "192.0.2.12", 24)
+			resp.Answer[0].Header().Ttl = 0
+			resp.Authoritative = true
+			_ = ch.Writer.WriteMsg(resp)
+		})
+		if got := sendAndExpect(t, c, zero, other, "192.0.2.1"); answerA(got) != "192.0.2.12" || got.Answer[0].Header().Ttl != 0 {
+			t.Fatalf("/24 didn't receive the new zero-TTL answer: %v", got)
+		}
+		if resp, _ := c.staleResponse(t.Context(), req, false, netip.MustParsePrefix("198.51.0.0/16")); resp == nil {
+			t.Fatal("/24 zero-TTL refresh retired /16's exact-source answer")
+		}
 	})
 }
 
