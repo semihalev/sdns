@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,5 +58,26 @@ func TestZeroTTLRefreshRetiresStaleFallbacks(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestZeroTTLAddresslessScopedReplyDoesNotRetireShared(t *testing.T) {
+	c := New(&config.Config{CacheSize: 1024, ServeStale: true, ECS: config.ECSConfig{Enabled: true}})
+	t.Cleanup(c.Stop)
+	req := reqWithECS("addressless-refresh.example.", 1, 24, "198.51.100.0")
+	old := seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.44"), netip.Prefix{}, time.Second, time.Hour)
+	upstream := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
+		resp := staleTestAnswer(ch.Request.Msg(), "192.0.2.45").SetEdns0(1232, false)
+		resp.Answer[0].Header().Ttl = 0
+		resp.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{
+			Code: dns.EDNS0SUBNET, Family: 1, SourceScope: 24, Address: netip.IPv4Unspecified().AsSlice(),
+		}}
+		_ = ch.Writer.WriteMsg(resp)
+	})
+	if got := answerA(runStaleQuery(t, c, req.Copy(), upstream, t.Context())); got != "192.0.2.45" {
+		t.Fatalf("expected the current zero-TTL answer, got %s", got)
+	}
+	if got, _ := c.store.LookupByKey(CacheKey{Question: req.Question[0]}.Hash()); got != old {
+		t.Fatal("addressless scoped response changed shared stale entry")
 	}
 }

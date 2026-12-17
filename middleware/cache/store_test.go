@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"net"
 	"net/netip"
 	"os"
 	"testing"
@@ -194,6 +195,36 @@ func TestStoreGetLookupRoundTrip(t *testing.T) {
 	}
 	if got.Answer[0].Header().Name != "example.com." {
 		t.Fatalf("answer owner = %q, want example.com.", got.Answer[0].Header().Name)
+	}
+}
+
+func TestStoreAddresslessECSResponseScope(t *testing.T) {
+	s := newTestStore(t)
+	resp := newTestSuccessResp("addressless.example.").SetEdns0(1232, false)
+	sub := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, Address: net.IPv4zero, SourceScope: 24}
+	resp.IsEdns0().Option = []dns.EDNS0{sub}
+	key := CacheKey{Question: resp.Question[0]}.Hash()
+	s.SetFromResponseWithKey(key, resp, lease.Lease{})
+	if _, ok := s.Lookup(resp); ok {
+		t.Fatal("a /0 reply with nonzero scope must not populate the shared entry")
+	}
+	scope := netip.MustParsePrefix("0.0.0.0/24")
+	scopedKey := CacheKey{Question: resp.Question[0], Scope: scope}
+	s.SetFromResponseScoped(scopedKey.Hash(), resp, scope, lease.Lease{})
+	if _, ok := s.LookupByKeyVerified(scopedKey.Hash(), scopedKey); ok {
+		t.Fatal("a /0 reply with nonzero scope must not populate a network entry")
+	}
+
+	sub.SourceScope = 0
+	s.SetFromResponseWithKey(key, resp, lease.Lease{})
+	entry, ok := s.Lookup(resp)
+	if !ok {
+		t.Fatal("a /0 reply with global scope should be shared")
+	}
+
+	sub.SourceScope = 24
+	if s.ReplaceIfCurrent(key, entry, resp, lease.Lease{}) {
+		t.Fatal("a /0 reply with nonzero scope must not replace the shared entry")
 	}
 }
 
