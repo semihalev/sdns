@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -153,6 +154,14 @@ func (pq *PrefetchQueue) processPrefetch(req PrefetchRequest) {
 	// from the copy (it is the cache key and the validation opt-out).
 	if opt := prefetchReq.IsEdns0(); opt != nil {
 		opt.SetDo(true)
+		// A shared entry must be refreshed for its global audience, not the
+		// triggering client's subnet. The cache-less pipeline strips ECS
+		// from replies before CAS write-back, so scope cannot be checked there.
+		if !req.Entry.scoped() {
+			opt.Option = slices.DeleteFunc(opt.Option, func(option dns.EDNS0) bool {
+				return option.Option() == dns.EDNS0SUBNET
+			})
+		}
 	} else {
 		prefetchReq.SetEdns0(dnsutil.DefaultMsgSize, true)
 	}
