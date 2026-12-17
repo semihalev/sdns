@@ -521,11 +521,10 @@ func TestServeStaleRejectsOriginallyZeroTTL(t *testing.T) {
 		targetReq.SetQuestion(targetName, dns.TypeA)
 		target := staleTestAnswer(targetReq, "192.0.2.75")
 		target.Answer[0].Header().Ttl = 0
-		c.store.SetFromResponse(target, false, time.Time{})
 		targetKey := CacheKey{Question: targetReq.Question[0]}.Hash()
-		if entry, ok := c.store.LookupByKey(targetKey); !ok || entry.remaining(time.Now()) <= 0 {
-			t.Fatal("zero-TTL target was not admitted under the existing minimum TTL floor")
-		}
+		// Seed a legacy entry to exercise the stale guard independently of
+		// the admission check that now rejects zero-TTL answers.
+		c.positive.Set(targetKey, NewCacheEntry(target, minTTL, 0))
 		targetCalls := 0
 		c.SetQueryer(&internalQueryer{handlers: []middleware.Handler{c, servfailHandler(&targetCalls)}})
 

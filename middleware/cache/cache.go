@@ -1850,9 +1850,7 @@ func (c *Cache) Set(key uint64, msg *dns.Msg) {
 	}
 	msgTTL := dnsutil.CalculateCacheTTLAt(filtered, mt, now)
 
-	// See Store.setFromResponseWithKey: a denial the zone granted no lifetime
-	// is not admitted (RFC 2308 §5), and neither is a signed positive answer
-	// whose signature fixes its lifetime at zero.
+	// See Store.setFromResponseWithKey: a zero lifetime is not admitted.
 	ttl := c.positive.ttl.Bound(msgTTL)
 	if ttl <= 0 {
 		return

@@ -696,12 +696,8 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 
 	switch mt {
 	case dnsutil.TypeSuccess, dnsutil.TypeReferral, dnsutil.TypeNXDomain, dnsutil.TypeNoRecords:
-		// A denial the zone granted no lifetime is not cacheable at all (RFC
-		// 2308 §5). Admitting it with a zero TTL would occupy a slot that
-		// every later read has to discard, and the entry could never be
-		// served. A positive answer reaches zero too when a signature fixes
-		// it there, an Original TTL of zero or a signature in its last
-		// second, and this guard is what keeps that one out.
+		// A zero lifetime is not cacheable, whether it comes from a denial,
+		// a signature bound, or a positive answer with TTL zero.
 		ttl := capTTL(s.positive.ttl.Bound(msgTTL))
 		if ttl > 0 {
 			if entry := newEntry(filtered, ttl); entry != nil {
@@ -775,9 +771,8 @@ func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg
 
 	switch mt {
 	case dnsutil.TypeSuccess, dnsutil.TypeReferral, dnsutil.TypeNXDomain, dnsutil.TypeNoRecords:
-		// A refresh that comes back as a denial with no zone-granted lifetime
-		// is dropped rather than stored. The entry it would have replaced
-		// keeps its own remaining TTL and re-resolves when that runs out.
+		// A refresh with no cacheable lifetime is dropped rather than stored.
+		// The previous entry keeps its remaining TTL and then re-resolves.
 		ttl := s.positive.ttl.Bound(msgTTL)
 		if ttl <= 0 {
 			return false

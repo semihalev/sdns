@@ -189,6 +189,12 @@ func CalculateCacheTTLAt(msg *dns.Msg, respType ResponseType, now time.Time) tim
 		return MinCacheTTL
 	}
 
+	// RFC 1123 §6.1.2.1: an upstream TTL of zero permits use for this
+	// transaction only. Do not promote it to the positive cache floor.
+	if minTTL == 0 {
+		return 0
+	}
+
 	// Positive answers take a floor, and it is a deliberate deviation rather
 	// than a right: RFC 1035 §3.2.1 makes a record's TTL the time after which
 	// the source should be consulted again, so holding a one-second record for
