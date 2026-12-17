@@ -3974,8 +3974,19 @@ func validResponseECS(query, reply *dns.OPT) bool {
 func matchingQueryECS(query *dns.OPT, subnet *dns.EDNS0_SUBNET) *dns.EDNS0_SUBNET {
 	if query != nil {
 		for _, option := range query.Option {
-			if sent, ok := option.(*dns.EDNS0_SUBNET); ok && subnet.Family == sent.Family &&
-				subnet.SourceNetmask == sent.SourceNetmask && subnet.Address.Equal(sent.Address) {
+			sent, ok := option.(*dns.EDNS0_SUBNET)
+			if !ok || subnet.Family != sent.Family || subnet.SourceNetmask != sent.SourceNetmask {
+				continue
+			}
+			// Packing masks the query address; callers of Resolve may leave host bits set.
+			ip := sent.Address
+			switch sent.Family {
+			case 1:
+				ip = ip.To4().Mask(net.CIDRMask(int(sent.SourceNetmask), 32))
+			case 2:
+				ip = ip.Mask(net.CIDRMask(int(sent.SourceNetmask), 128))
+			}
+			if subnet.Address.Equal(ip) {
 				return sent
 			}
 		}
