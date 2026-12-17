@@ -801,15 +801,15 @@ func (c *Cache) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 	rw.meta = meta
 	rw.internal = internal
 	rw.proved = ch.SourceProved()
-	// Capture the old generation before resolution so an uncacheable
-	// success cannot retire an entry that was installed concurrently.
+	// Capture every expired fallback generation before resolution: a
+	// zero-TTL success replaces the request's stale data, regardless of
+	// the response scope, but must not retire a concurrent write.
 	if c.config.ServeStale {
 		now := time.Now()
-		if entry, ok := c.store.lookupRetainedPositiveVerified(cacheKey, CacheKey{Question: q, CD: requestCD}); ok && entry.remaining(now) <= 0 {
-			rw.stale.shared = staleGeneration{cacheKey, entry}
-		}
-		if entry, key, _ := c.scopedLookup(q, requestCD, clientScope); entry != nil && entry.remaining(now) <= 0 {
-			rw.stale.scoped = staleGeneration{key, entry}
+		for key, entry := range c.staleCandidates(q, requestCD, clientScope) {
+			if entry.remaining(now) <= 0 {
+				rw.stale = append(rw.stale, staleGeneration{key, entry})
+			}
 		}
 	}
 	ch.Writer = rw
@@ -823,7 +823,7 @@ func (c *Cache) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 		rw.requestTreeBypassesSharedDenial = false
 		rw.denialMissWitness = nil
 		rw.meta = nil
-		rw.stale = staleRefresh{}
+		rw.stale = nil
 		rw.internal = false
 		rw.proved = false
 		c.writerPool.Put(rw)

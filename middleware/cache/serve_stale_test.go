@@ -177,6 +177,13 @@ func TestZeroTTLRefreshRetiresOriginalECSScope(t *testing.T) {
 			req.IsEdns0().Option = []dns.EDNS0{sub}
 			oldScope := netip.MustParsePrefix("198.51.96.0/20")
 			seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.44"), oldScope, time.Second, time.Hour)
+			wideScope := netip.MustParsePrefix("198.51.0.0/16")
+			seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.43"), wideScope, time.Second, time.Hour)
+			otherScope := netip.MustParsePrefix("203.0.113.0/24")
+			other := seedStaleEntry(t, c, staleTestAnswer(req, "192.0.2.40"), otherScope, time.Second, time.Hour)
+			cdAnswer := staleTestAnswer(req, "192.0.2.41")
+			cdAnswer.CheckingDisabled = true
+			otherCD := seedStaleEntry(t, c, cdAnswer, oldScope, time.Second, time.Hour)
 			zero := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
 				if tc.newGeneration {
 					key := CacheKey{Question: req.Question[0], Scope: oldScope}.Hash()
@@ -193,6 +200,16 @@ func TestZeroTTLRefreshRetiresOriginalECSScope(t *testing.T) {
 			})
 			if got := answerA(runStaleQuery(t, c, req.Copy(), zero, t.Context())); got != "192.0.2.45" {
 				t.Fatalf("expected current zero-TTL answer, got %q", got)
+			}
+			q := req.Question[0]
+			if _, ok := c.store.LookupByKey(CacheKey{Question: q, Scope: wideScope}.Hash()); ok {
+				t.Fatal("matching /16 fallback survived")
+			}
+			if got, _ := c.store.LookupByKey(CacheKey{Question: q, Scope: otherScope}.Hash()); got != other {
+				t.Fatal("unrelated ECS audience was removed")
+			}
+			if got, _ := c.store.LookupByKey(CacheKey{Question: q, CD: true, Scope: oldScope}.Hash()); got != otherCD {
+				t.Fatal("unrelated CD partition was removed")
 			}
 			calls := 0
 			resp := runStaleQuery(t, c, req.Copy(), servfailHandler(&calls), t.Context())

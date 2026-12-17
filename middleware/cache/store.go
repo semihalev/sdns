@@ -650,9 +650,7 @@ type staleGeneration struct {
 	entry *CacheEntry
 }
 
-type staleRefresh struct {
-	shared, scoped staleGeneration
-}
+type staleRefresh []staleGeneration
 
 func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool, stale staleRefresh) {
 	// Direct writers (the resolver's own store, a prefetch) skip
@@ -714,12 +712,10 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 				s.positive.setAt(key, entry, now)
 			}
 		} else if mt == dnsutil.TypeSuccess && msgTTL == 0 {
-			// A zero-TTL success refreshes the audience without storing a
-			// replacement (RFC 8767 §4). The old and new scopes may differ,
-			// so retire the observed generation under its original key.
-			s.retireRefreshedGeneration(stale.scoped, resp.Question[0], keyCD)
-			if !scoped {
-				s.retireRefreshedGeneration(stale.shared, resp.Question[0], keyCD)
+			// No replacement is cacheable (RFC 8767 §4), so retire all
+			// stale fallbacks observed under the request's original keys.
+			for _, generation := range stale {
+				s.retireRefreshedGeneration(generation, resp.Question[0], keyCD)
 			}
 		}
 		// A scoped write has no source prefix here (only its already-hashed
