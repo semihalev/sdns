@@ -335,8 +335,10 @@ func TestNetworkOutageGoroutineBacklog(t *testing.T) {
 		// ~200 qps, the production node's real inbound rate. The point of
 		// the fixture is a network incident under NORMAL load; an offered
 		// rate that saturates the healthy arm invalidates the comparison.
-		arrivalRate  = 5 * time.Millisecond
-		outageWindow = 6 * time.Second
+		arrivalRate = 5 * time.Millisecond
+		// Offer several times the global slot count in each arm. Use a
+		// fixed count so a slow runner can't turn an arm into a tiny sample.
+		queries = 4 * maxConcurrent
 	)
 
 	// Root refers every zone to an in-bailiwick nameserver with V4 glue only.
@@ -417,41 +419,36 @@ func TestNetworkOutageGoroutineBacklog(t *testing.T) {
 		CheckingDisable: true,
 	}
 
-	testStartGoroutines := runtime.NumGoroutine()
-
-	// runArm builds a FRESH resolver (its own circuit breaker, delegation
-	// cache, singleflight group), proves the wiring resolves while healthy,
-	// then drives a fixed-rate query stream, optionally with the leaf
-	// authorities dark. Fresh state per arm matters: breaker trips earned
-	// under one arm's load must not leak into the next arm's measurements.
-	// Naming is namespaced per arm so the shared fixtures stay stateless.
-	runArm := func(prefix string, dark bool) (peak goroutineCensus, r *Resolver, issued, resolved int64, baseline int) {
-		// Wait out the previous arm's detached jobs so this arm's warm-up
-		// and baseline aren't measured against leftover load.
-		settleDeadline := time.Now().Add(40 * time.Second)
-		for time.Now().Before(settleDeadline) &&
-			runtime.NumGoroutine() > testStartGoroutines+20 {
-			time.Sleep(250 * time.Millisecond)
-		}
-
-		r = newOutageResolver(rootServers, maxConcurrent)
+	// Build the healthy and outage resolvers before the first census so
+	// their fixed workers belong to the baseline. As before, the mixed
+	// resolver is created only after the drain baseline is taken.
+	newResolver := func() *Resolver {
+		r := newOutageResolver(rootServers, maxConcurrent)
 		r.resolveTarget.Store(&mapper)
+		return r
+	}
+	healthyResolver, outageResolver := newResolver(), newResolver()
+	baselineStacks := goroutineStacks()
+	baseline := len(baselineStacks)
 
-		resolve := func(name string, budget time.Duration) error {
-			req := new(dns.Msg)
-			req.SetQuestion(name, dns.TypeA)
-			req.CheckingDisabled = true
-			ctx, cancel := context.WithTimeout(context.Background(), budget)
-			defer cancel()
-			ctx = context.WithValue(ctx, contextKeyRequestID, req.Id)
-			_, err := r.Resolve(ctx, req, rootServers, false, 30, 0, true, nil)
-			return err
-		}
+	resolve := func(r *Resolver, name string, budget time.Duration) error {
+		req := new(dns.Msg)
+		req.SetQuestion(name, dns.TypeA)
+		req.CheckingDisabled = true
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		ctx = context.WithValue(ctx, contextKeyRequestID, req.Id)
+		_, err := r.Resolve(ctx, req, rootServers, false, 30, 0, true, nil)
+		return err
+	}
 
+	// Each arm has fresh resolver state, so another arm's delegation cache
+	// and breaker trips cannot change which exchanges reach the wire.
+	runArm := func(r *Resolver, prefix string, dark bool) (peak goroutineCensus, resolved int64) {
 		// Prove the arm's resolver actually resolves before drawing any
 		// conclusion from goroutine counts under failure.
 		before := child.answered.Load()
-		if err := resolve("www."+prefix+"warm.test.", 5*time.Second); err != nil ||
+		if err := resolve(r, "www."+prefix+"warm.test.", 5*time.Second); err != nil ||
 			child.answered.Load() == before {
 			t.Fatalf("%s arm: fixture never resolved while healthy (err=%v, child_answered_delta=%d, "+
 				"root_rx=%d child_rx=%d, goroutines=%d); numbers would be meaningless",
@@ -459,40 +456,23 @@ func TestNetworkOutageGoroutineBacklog(t *testing.T) {
 				root.received.Load(), child.received.Load(), runtime.NumGoroutine())
 		}
 
-		// Let the warm-up's own detached V6 job settle so it is not
-		// counted as backlog.
-		time.Sleep(500 * time.Millisecond)
-		runtime.GC()
-		baseline = runtime.NumGoroutine()
-		baselineStacks := goroutineStacks()
-
+		rootBefore, childBefore := root.received.Load(), child.received.Load()
 		if dark {
 			child.dropping.Store(true)
 			defer child.dropping.Store(false)
 		}
 
-		var issuedN, resolvedN atomic.Int64
+		var resolvedN atomic.Int64
 		stop := make(chan struct{})
 		peakCh := make(chan goroutineCensus, 1)
 		go sampleCensus(r, baselineStacks, 20*time.Millisecond, stop, peakCh)
 
-		if dark {
-			// Attribute the outage-arm backlog to its spawn sites while the
-			// incident is at full pressure.
-			midDump := time.AfterFunc(outageWindow*3/4, func() {
-				dumpTopStacks(t, prefix+"-mid-outage", 10)
-			})
-			defer midDump.Stop()
-		}
-
 		var wg sync.WaitGroup
-		deadline := time.Now().Add(outageWindow)
-		for i := 0; time.Now().Before(deadline); i++ {
+		for i := range queries {
 			wg.Add(1)
-			issuedN.Add(1)
 			go func(n int) {
 				defer wg.Done()
-				if resolve(fmt.Sprintf("www.%s%d.test.", prefix, n), 10*time.Second) == nil {
+				if resolve(r, fmt.Sprintf("www.%s%d.test.", prefix, n), 10*time.Second) == nil {
 					resolvedN.Add(1)
 				}
 			}(i)
@@ -500,30 +480,35 @@ func TestNetworkOutageGoroutineBacklog(t *testing.T) {
 		}
 		wg.Wait()
 		close(stop)
-		return <-peakCh, r, issuedN.Load(), resolvedN.Load(), baseline
+		peak, resolved = <-peakCh, resolvedN.Load()
+		if dark {
+			rootQueries, childQueries := root.received.Load()-rootBefore, child.received.Load()-childBefore
+			t.Logf("wire during outage: root_rx=%d child_rx=%d (offered=%d), "+
+				"referrals answered, leaf queries swallowed", rootQueries, childQueries, queries)
+			if resolved != 0 || childQueries == 0 || peak.exchanges == 0 {
+				t.Fatal("outage arm did not observe in-flight exchanges to a blackholed leaf")
+			}
+		}
+		return peak, resolved
 	}
 
 	// Control arm, healthy network. It proves the offered load is one the
 	// resolver keeps up with, so the outage arm measures the outage.
-	healthy, _, healthyIssued, healthyOK, _ := runArm("ok", false)
+	healthy, healthyOK := runArm(healthyResolver, "ok", false)
 	t.Logf("healthy: offered=%d resolved=%d peak lookups=%d exchanges=%d other=%d",
-		healthyIssued, healthyOK, healthy.lookups, healthy.exchanges, healthy.other)
-	if healthyOK*10 < healthyIssued*8 {
+		queries, healthyOK, healthy.lookups, healthy.exchanges, healthy.other)
+	if healthyOK*10 < queries*8 {
 		t.Fatalf("healthy arm resolved only %d/%d, the offered load saturates the resolver "+
 			"even without an outage, so the arms are not comparable; lower the arrival rate",
-			healthyOK, healthyIssued)
+			healthyOK, queries)
 	}
 
 	// Partial outage arm, leaf authorities dark, root keeps answering
 	// referrals, queries keep arriving at the same rate.
-	rootBefore, childBefore := root.received.Load(), child.received.Load()
-	outage, outageResolver, outageIssued, outageOK, baseline := runArm("z", true)
+	outage, outageOK := runArm(outageResolver, "z", true)
 
 	t.Logf("outage:  offered=%d resolved=%d peak lookups=%d exchanges=%d other=%d",
-		outageIssued, outageOK, outage.lookups, outage.exchanges, outage.other)
-	t.Logf("wire during outage: root_rx=%d child_rx=%d (offered=%d), "+
-		"referrals answered, leaf queries swallowed",
-		root.received.Load()-rootBefore, child.received.Load()-childBefore, outageIssued)
+		queries, outageOK, outage.lookups, outage.exchanges, outage.other)
 
 	// Destination-fairness arm, the "one provider's network is down"
 	// scenario. Two dead zones (each hiding behind ever-fresh NS addresses,
@@ -532,52 +517,35 @@ func TestNetworkOutageGoroutineBacklog(t *testing.T) {
 	// destination pays for itself via its per-zone quota, and resolution
 	// for everyone else keeps flowing.
 	{
-		settleDeadline := time.Now().Add(40 * time.Second)
-		for time.Now().Before(settleDeadline) &&
-			runtime.NumGoroutine() > testStartGoroutines+20 {
-			time.Sleep(250 * time.Millisecond)
-		}
-
-		r := newOutageResolver(rootServers, maxConcurrent)
-		r.resolveTarget.Store(&mapper)
-
-		resolve := func(name string) error {
-			req := new(dns.Msg)
-			req.SetQuestion(name, dns.TypeA)
-			req.CheckingDisabled = true
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			ctx = context.WithValue(ctx, contextKeyRequestID, req.Id)
-			_, err := r.Resolve(ctx, req, rootServers, false, 30, 0, true, nil)
-			return err
-		}
-
+		mixedResolver := newResolver()
+		darkBefore := darkChild.received.Load()
 		var wg sync.WaitGroup
-		var healthyIss, healthyRes, darkIss atomic.Int64
-		deadline := time.Now().Add(outageWindow)
-		for i := 0; time.Now().Before(deadline); i++ {
+		var healthyRes atomic.Int64
+		for i := range queries {
 			wg.Add(1)
 			go func(n int) {
 				defer wg.Done()
 				if n%2 == 0 {
-					healthyIss.Add(1)
-					if resolve(fmt.Sprintf("www.good%d.test.", n)) == nil {
+					if resolve(mixedResolver, fmt.Sprintf("www.good%d.test.", n), 10*time.Second) == nil {
 						healthyRes.Add(1)
 					}
 					return
 				}
-				darkIss.Add(1)
 				// Half the load hammers two dead zones, many hosts, few
 				// zones, exactly the popular-destination outage shape.
-				_ = resolve(fmt.Sprintf("www%d.dead%d.test.", n, n%4/2))
+				_ = resolve(mixedResolver, fmt.Sprintf("www%d.dead%d.test.", n, n%4/2), 10*time.Second)
 			}(i)
 			time.Sleep(arrivalRate)
 		}
 		wg.Wait()
+		if darkChild.received.Load() == darkBefore {
+			t.Fatal("mixed arm never reached the blackholed leaf")
+		}
 
-		ratio := float64(healthyRes.Load()) / float64(max(healthyIss.Load(), 1))
+		const healthyIssued = queries / 2
+		ratio := float64(healthyRes.Load()) / healthyIssued
 		t.Logf("fairness: healthy=%d/%d (%.1f%%) dark_offered=%d",
-			healthyRes.Load(), healthyIss.Load(), 100*ratio, darkIss.Load())
+			healthyRes.Load(), healthyIssued, 100*ratio, queries-healthyIssued)
 
 		// The healthy half must be essentially untouched by the dead
 		// destination. This is the property that makes shedding
@@ -585,19 +553,21 @@ func TestNetworkOutageGoroutineBacklog(t *testing.T) {
 		if ratio < 0.9 {
 			t.Errorf("healthy resolution collapsed during a single-destination outage: "+
 				"%d/%d (%.1f%%), want >= 90%%; the dead destination is starving healthy zones",
-				healthyRes.Load(), healthyIss.Load(), 100*ratio)
+				healthyRes.Load(), healthyIssued, 100*ratio)
 		}
 	}
 
 	// Recovery, network restored, load stopped. Detached jobs get their
 	// full 30s budget to retire; sample until they do or the budget expires.
+	if err := resolve(outageResolver, "www.recovered.test.", 5*time.Second); err != nil {
+		t.Errorf("resolution did not recover after restoring the leaf: %v", err)
+	}
 	drained := runtime.NumGoroutine()
 	if drained > baseline*2 {
 		dumpTopStacks(t, "post-outage", 8)
 	}
 	drainDeadline := time.Now().Add(35 * time.Second)
 	for time.Now().Before(drainDeadline) {
-		runtime.GC()
 		drained = runtime.NumGoroutine()
 		if drained <= baseline*2 {
 			break
