@@ -122,6 +122,9 @@ type entryRare struct {
 	// PrefetchEligible() reflects this.
 	scope netip.Prefix
 	ede   *dns.EDNS0_EDE // Preserved EDE information
+	// exactSource restricts a scope longer than the sent source to repeats
+	// of that source prefix, not more-specific queries it would cover.
+	exactSource bool
 	// wallCut is the lease's wall-clock deadline when the lease holds one
 	// on each clock; cutUntil then holds the monotonic one. Only an answer
 	// under a delegation from the verified root copy inherits both.
@@ -135,6 +138,10 @@ func (e *CacheEntry) scopeKey() netip.Prefix {
 		return netip.Prefix{}
 	}
 	return e.rare.scope
+}
+
+func (e *CacheEntry) matchesSource(source netip.Prefix) bool {
+	return e.rare == nil || !e.rare.exactSource || e.rare.scope == source
 }
 
 // edeOption is the EDE the entry preserves, nil when none.

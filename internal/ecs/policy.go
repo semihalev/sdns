@@ -226,9 +226,8 @@ func (p *Policy) Clamp(in *dns.EDNS0_SUBNET) *dns.EDNS0_SUBNET {
 // ClampScope normalises an authoritative server's response SCOPE for
 // cache-key purposes. Two RFC 7871 rules apply:
 //
-//   - §7.1.2: a server MUST NOT return SCOPE > SOURCE. If it does
-//     (privacy violation), clamp down to SOURCE so the misbehaving
-//     authority can't widen our cache key past what we forwarded.
+//   - §7.3.1: a longer SCOPE is keyed at SOURCE; the cache must also
+//     restrict those answers to the exact source prefix.
 //
 //   - Stage-2 cardinality cap: scopes narrower than MinScopeV4 /
 //     MinScopeV6 are widened to the minimum, capping the worst-case

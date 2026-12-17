@@ -169,10 +169,9 @@ func TestPolicy_ClampScope_NilOrInvalid(t *testing.T) {
 	}
 }
 
-func TestPolicy_ClampScope_RejectsScopeNarrowerThanSource(t *testing.T) {
-	// RFC 7871 §7.1.2: SCOPE > SOURCE is a privacy violation; widen
-	// to source so the misbehaving authority can't push the cache
-	// key past what we forwarded.
+func TestPolicy_ClampScope_KeysLongerScopeAtSource(t *testing.T) {
+	// RFC 7871 §7.3.1: the cache uses SOURCE for the key and restricts
+	// reuse to that source prefix.
 	p := &Policy{MinScopeV4: 24}
 	scope := mustPrefix(t, "203.0.113.42/30") // narrower than what we forwarded
 	source := mustPrefix(t, "203.0.113.0/24")

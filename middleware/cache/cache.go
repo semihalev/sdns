@@ -1031,6 +1031,9 @@ func (c *Cache) scopedLookup(q dns.Question, cd bool, clientPrefix netip.Prefix)
 		if !ok || !entryMatchesKey(entry, CacheKey{Question: q, CD: cd, Scope: scope}) {
 			continue
 		}
+		if !entry.matchesSource(clientPrefix) {
+			continue
+		}
 		if entry.remaining(now) > 0 {
 			return entry, key, scope
 		}

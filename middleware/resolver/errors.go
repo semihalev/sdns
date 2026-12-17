@@ -55,6 +55,10 @@ var (
 		Code:    dns.ExtendedErrorCodeOther,
 		Message: "EDNS query refused",
 	}
+	errMismatchedECS = &dnsutil.EDEError{
+		Code:    dns.ExtendedErrorCodeInvalidData,
+		Message: "Response ECS does not match the query",
+	}
 )
 
 // NewNetworkError creates a network error with EDE information.

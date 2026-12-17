@@ -45,7 +45,7 @@ func (c *Cache) staleCandidates(q dns.Question, cd bool, clientScope netip.Prefi
 			want.Scope = scope
 			key := want.Hash()
 			entry, ok := c.store.LookupByKeyVerified(key, want)
-			if !ok {
+			if !ok || !entry.matchesSource(clientScope) {
 				continue
 			}
 			if !yield(key, entry) {

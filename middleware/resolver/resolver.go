@@ -2518,6 +2518,14 @@ func (r *Resolver) exchange(ctx context.Context, rs *resolveState, interrupts *I
 		return nil, err
 	}
 
+	// RFC 7871 §7.3: discard a response with mismatched ECS. Compare
+	// against this exchange's request, including after a retry without EDNS.
+	if resp != nil && !validResponseECS(req.IsEdns0(), resp.IsEdns0()) {
+		ReleaseConn(co)
+		err = errMismatchedECS
+		return nil, err
+	}
+
 	// Handle connection pooling
 	if proto == "tcp" && r.tcpPool != nil && r.cfg.TCPKeepalive && (isRoot || isTLD) {
 		// Return connection to pool
@@ -3941,15 +3949,70 @@ func (r *Resolver) clearAdditional(req, resp *dns.Msg, extra ...bool) *dns.Msg {
 	shouldClearExtra := len(extra) == 0 || !extra[0]
 
 	if shouldClearExtra {
+		opt := answerOPT(req.IsEdns0(), resp.IsEdns0())
 		resp.Extra = []dns.RR{}
 
-		// Preserve EDNS0 if present
-		if opt := req.IsEdns0(); opt != nil {
+		if opt != nil {
 			resp.Extra = append(resp.Extra, opt)
 		}
 	}
 
 	return resp
+}
+
+// Keep the authority's ECS scope for the answer cache, without forwarding
+// its other EDNS options or changing the request's OPT. The client-facing
+// EDNS writer adds its own options and strips ECS after cache admission.
+func answerOPT(query, reply *dns.OPT) *dns.OPT {
+	if query == nil || reply == nil {
+		return query
+	}
+	for _, option := range reply.Option {
+		scoped, ok := option.(*dns.EDNS0_SUBNET)
+		if !ok || scoped.SourceScope == 0 {
+			continue
+		}
+		if sent := matchingQueryECS(query, scoped); sent != nil {
+			subnet := *sent
+			subnet.SourceScope = scoped.SourceScope
+			return &dns.OPT{Hdr: query.Hdr, Option: []dns.EDNS0{&subnet}}
+		}
+	}
+	return query
+}
+
+func validResponseECS(query, reply *dns.OPT) bool {
+	if reply != nil {
+		for _, option := range reply.Option {
+			if subnet, ok := option.(*dns.EDNS0_SUBNET); ok && matchingQueryECS(query, subnet) == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func matchingQueryECS(query *dns.OPT, subnet *dns.EDNS0_SUBNET) *dns.EDNS0_SUBNET {
+	if query != nil {
+		for _, option := range query.Option {
+			sent, ok := option.(*dns.EDNS0_SUBNET)
+			if !ok || subnet.Family != sent.Family || subnet.SourceNetmask != sent.SourceNetmask {
+				continue
+			}
+			// Packing masks the query address; callers of Resolve may leave host bits set.
+			ip := sent.Address
+			switch sent.Family {
+			case 1:
+				ip = ip.To4().Mask(net.CIDRMask(int(sent.SourceNetmask), 32))
+			case 2:
+				ip = ip.Mask(net.CIDRMask(int(sent.SourceNetmask), 128))
+			}
+			if subnet.Address.Equal(ip) {
+				return sent
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Resolver) equalServers(s1, s2 *authority.Servers) bool {
