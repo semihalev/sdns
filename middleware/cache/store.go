@@ -644,7 +644,24 @@ func (s *Store) SetFromResponseScoped(key uint64, resp *dns.Msg, scope netip.Pre
 	s.setFromResponseWithKey(key, resp, scope, cut, resp.CheckingDisabled)
 }
 
+// A /0 reply with nonzero scope is only reusable for /0 queries (RFC 7871
+// §7.3.1), not the general audience or the original ECS retry's network.
+// The cache has no separate /0-only key, so leave that reply uncached.
+func addresslessECSHasScopedAnswer(resp *dns.Msg) bool {
+	if opt := resp.IsEdns0(); opt != nil {
+		for _, option := range opt.Option {
+			if sub, ok := option.(*dns.EDNS0_SUBNET); ok && sub.SourceNetmask == 0 && sub.SourceScope != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool) {
+	if addresslessECSHasScopedAnswer(resp) {
+		return
+	}
 	// Direct writers (the resolver's own store, a prefetch) skip
 	// ResponseWriter.WriteMsg, so the class rule is applied here too.
 	resp = dropForeignClass(resp)
@@ -744,7 +761,7 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 //     caches can't be swapped atomically, and the negative entry's
 //     short TTL re-resolves naturally.
 func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg, cut lease.Lease) bool {
-	if expected == nil || len(resp.Question) == 0 {
+	if expected == nil || len(resp.Question) == 0 || addresslessECSHasScopedAnswer(resp) {
 		return false
 	}
 	// A refresh comes from the cache-less prefetch pipeline, past
