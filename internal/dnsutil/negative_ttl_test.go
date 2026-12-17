@@ -99,7 +99,10 @@ func TestPositiveTTLKeepsTheFloor(t *testing.T) {
 		return msg
 	}
 
-	for _, seconds := range []uint32{0, 1, 4} {
+	if got := CalculateCacheTTL(answer(0), TypeSuccess); got != 0 {
+		t.Errorf("positive answer with TTL 0: got %v, want no cache lifetime", got)
+	}
+	for _, seconds := range []uint32{1, 4} {
 		if got := CalculateCacheTTL(answer(seconds), TypeSuccess); got != MinCacheTTL {
 			t.Errorf("positive answer with %ds TTL: got %v, want the %v floor", seconds, got, MinCacheTTL)
 		}

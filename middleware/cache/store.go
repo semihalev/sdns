@@ -624,13 +624,14 @@ func (s *Store) SetFromResponseWithCut(resp *dns.Msg, keyCD bool, cut lease.Leas
 		netip.Prefix{},
 		cut,
 		keyCD,
+		staleRefresh{},
 	)
 }
 
 // SetFromResponseWithKey is the pre-keyed form of SetFromResponse,
 // used by ResponseWriter.WriteMsg, which has the key already.
 func (s *Store) SetFromResponseWithKey(key uint64, resp *dns.Msg, cut lease.Lease) {
-	s.setFromResponseWithKey(key, resp, netip.Prefix{}, cut, resp.CheckingDisabled)
+	s.setFromResponseWithKey(key, resp, netip.Prefix{}, cut, resp.CheckingDisabled, staleRefresh{})
 }
 
 // SetFromResponseScoped is SetFromResponseWithKey for entries that
@@ -641,8 +642,15 @@ func (s *Store) SetFromResponseWithKey(key uint64, resp *dns.Msg, cut lease.Leas
 // has no client IP to derive ECS from, so refreshing a scoped entry would
 // lose its scope and store the wrong-audience answer.
 func (s *Store) SetFromResponseScoped(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease) {
-	s.setFromResponseWithKey(key, resp, scope, cut, resp.CheckingDisabled)
+	s.setFromResponseWithKey(key, resp, scope, cut, resp.CheckingDisabled, staleRefresh{})
 }
+
+type staleGeneration struct {
+	key   uint64
+	entry *CacheEntry
+}
+
+type staleRefresh []staleGeneration
 
 // A /0 reply with nonzero scope is only reusable for /0 queries (RFC 7871
 // §7.3.1), not the general audience or the original ECS retry's network.
@@ -658,7 +666,7 @@ func addresslessECSHasScopedAnswer(resp *dns.Msg) bool {
 	return false
 }
 
-func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool) {
+func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Prefix, cut lease.Lease, keyCD bool, stale staleRefresh) {
 	if addresslessECSHasScopedAnswer(resp) {
 		return
 	}
@@ -713,16 +721,18 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 
 	switch mt {
 	case dnsutil.TypeSuccess, dnsutil.TypeReferral, dnsutil.TypeNXDomain, dnsutil.TypeNoRecords:
-		// A denial the zone granted no lifetime is not cacheable at all (RFC
-		// 2308 §5). Admitting it with a zero TTL would occupy a slot that
-		// every later read has to discard, and the entry could never be
-		// served. A positive answer reaches zero too when a signature fixes
-		// it there, an Original TTL of zero or a signature in its last
-		// second, and this guard is what keeps that one out.
+		// A zero lifetime is not cacheable, whether it comes from a denial,
+		// a signature bound, or a positive answer with TTL zero.
 		ttl := capTTL(s.positive.ttl.Bound(msgTTL))
 		if ttl > 0 {
 			if entry := newEntry(filtered, ttl); entry != nil {
 				s.positive.setAt(key, entry, now)
+			}
+		} else if mt == dnsutil.TypeSuccess && msgTTL == 0 {
+			// No replacement is cacheable (RFC 8767 §4), so retire all
+			// stale fallbacks observed under the request's original keys.
+			for _, generation := range stale {
+				s.retireRefreshedGeneration(generation, resp.Question[0], keyCD)
 			}
 		}
 		// A scoped write has no source prefix here (only its already-hashed
@@ -792,9 +802,8 @@ func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg
 
 	switch mt {
 	case dnsutil.TypeSuccess, dnsutil.TypeReferral, dnsutil.TypeNXDomain, dnsutil.TypeNoRecords:
-		// A refresh that comes back as a denial with no zone-granted lifetime
-		// is dropped rather than stored. The entry it would have replaced
-		// keeps its own remaining TTL and re-resolves when that runs out.
+		// A refresh with no cacheable lifetime is dropped rather than stored.
+		// The previous entry keeps its remaining TTL and then re-resolves.
 		ttl := s.positive.ttl.Bound(msgTTL)
 		if ttl <= 0 {
 			return false
@@ -822,6 +831,12 @@ func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg
 // still the entry under key; a newer entry there is left alone.
 func (s *Store) retireIfCurrent(key uint64, expected *CacheEntry) bool {
 	return s.positive.cache.CompareAndDelete(key, expected)
+}
+
+func (s *Store) retireRefreshedGeneration(stale staleGeneration, q dns.Question, cd bool) {
+	if stale.entry != nil && entryMatchesKey(stale.entry, CacheKey{Question: q, CD: cd, Scope: stale.entry.scopeKey()}) {
+		s.retireIfCurrent(stale.key, stale.entry)
+	}
 }
 
 // SetEntryWithKey replaces a stored entry directly. Used by
