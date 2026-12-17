@@ -689,7 +689,8 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 		// The policy cap may have broadened the key. An exact-source
 		// answer cannot be stored there, nor at /0 (the shared key).
 		if exactSource && (source.Bits() == 0 || source != scope.Masked()) {
-			return
+			// Skip admission but let a successful refresh retire stale answers below.
+			msgTTL = 0
 		}
 	}
 	scope = normalizeKeyScope(scope)
