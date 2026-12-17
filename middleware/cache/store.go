@@ -9,6 +9,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/internal/cache"
 	"github.com/semihalev/sdns/internal/dnsutil"
+	"github.com/semihalev/sdns/internal/ecs"
 	"github.com/semihalev/sdns/internal/lease"
 	"github.com/semihalev/sdns/middleware"
 	"github.com/semihalev/sdns/middleware/resolver/dnssec"
@@ -656,6 +657,16 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 	filtered := filterCacheableAnswer(resp)
 	msgTTL := dnsutil.CalculateCacheTTLAt(filtered, mt, now)
 
+	var exactSource bool
+	if scope.IsValid() {
+		_, source := ecs.ResponseScope(resp)
+		exactSource = source.IsValid()
+		// The policy cap may have broadened the key. An exact-source
+		// answer cannot be stored there, nor at /0 (the shared key).
+		if exactSource && (source.Bits() == 0 || source != scope.Masked()) {
+			return
+		}
+	}
 	scope = normalizeKeyScope(scope)
 	scoped := scope.IsValid()
 
@@ -689,6 +700,9 @@ func (s *Store) setFromResponseWithKey(key uint64, resp *dns.Msg, scope netip.Pr
 		// in-tree path, but an entry filed under a CD the response no
 		// longer carries would be unreachable rather than merely misfiled.
 		e.cd = keyCD
+		if exactSource {
+			e.rare.exactSource = true
+		}
 		e.setLease(cut)
 		s.stampSidecar(e, msg)
 		return e
@@ -768,6 +782,9 @@ func (s *Store) ReplaceIfCurrent(key uint64, expected *CacheEntry, resp *dns.Msg
 		}
 		entry.cd = expected.cd
 		entry.setRare(expected.scopeKey(), entry.edeOption())
+		if expected.rare != nil && expected.rare.exactSource {
+			entry.rare.exactSource = true
+		}
 		entry.setLease(cut)
 		s.stampSidecar(entry, filtered)
 		return entry

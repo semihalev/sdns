@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -391,6 +392,102 @@ func TestECSCache_PurgeRemovesScopedEntries(t *testing.T) {
 	}
 }
 
+func TestECSCache_LongerScopeRequiresExactSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, address string
+		family        uint16
+		source, scope uint8
+	}{
+		{"IPv4", "198.51.0.0", 1, 16, 24},
+		{"IPv6", "2001:db8:1200::", 2, 48, 56},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(makeECSTestConfig(t))
+			t.Cleanup(c.Stop)
+			calls := 0
+			upstream := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
+				calls++
+				req := ch.Request.Msg()
+				subnet := *req.IsEdns0().Option[0].(*dns.EDNS0_SUBNET)
+				subnet.SourceScope = tc.scope
+				address := "192.0.2.11"
+				if subnet.SourceNetmask == tc.scope {
+					address = "192.0.2.22"
+				}
+				resp := reply(req, address, 0).SetEdns0(1232, false)
+				resp.IsEdns0().Option = []dns.EDNS0{&subnet}
+				_ = ch.Writer.WriteMsg(resp)
+			})
+			for _, query := range []struct {
+				bits  uint8
+				want  string
+				calls int
+			}{
+				{tc.source, "192.0.2.11", 1},
+				{tc.source, "192.0.2.11", 1},
+				{tc.scope, "192.0.2.22", 2},
+				{tc.source, "192.0.2.11", 2},
+			} {
+				req := reqWithECS("exact-source.example.", tc.family, query.bits, tc.address)
+				resp := sendAndExpect(t, c, upstream, req, "192.0.2.1")
+				if got := answerA(resp); got != query.want || calls != query.calls {
+					t.Fatalf("source /%d: answer %s, upstream calls %d; want %s, %d", query.bits, got, calls, query.want, query.calls)
+				}
+			}
+		})
+	}
+}
+
+func TestECSCache_StaleLongerScopeRequiresExactSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(&config.Config{CacheSize: 1024, ServeStale: true, ECS: config.ECSConfig{Enabled: true}})
+		defer c.Stop()
+		upstream := middleware.HandlerFunc(func(_ context.Context, ch *middleware.Chain) {
+			req := ch.Request.Msg()
+			resp := reply(req, "192.0.2.11", 24)
+			resp.IsEdns0().Option[0].(*dns.EDNS0_SUBNET).SourceNetmask = 16
+			_ = ch.Writer.WriteMsg(resp)
+		})
+		req := reqWithECS("stale-exact-source.example.", 1, 16, "198.51.0.0")
+		sendAndExpect(t, c, upstream, req, "192.0.2.1")
+		time.Sleep(301 * time.Second) // Past the answer's 300-second TTL.
+
+		if resp, _ := c.staleResponse(t.Context(), req, false, netip.MustParsePrefix("198.51.0.0/16")); resp == nil {
+			t.Fatal("same /16 couldn't use its stale answer")
+		}
+		other := reqWithECS("stale-exact-source.example.", 1, 24, "198.51.0.0")
+		if resp, _ := c.staleResponse(t.Context(), other, false, netip.MustParsePrefix("198.51.0.0/24")); resp != nil {
+			t.Fatalf("/24 reused /16's stale answer: %v", resp)
+		}
+	})
+}
+
+func TestECSCache_DirectScopedWriteRespectsExactSource(t *testing.T) {
+	c := New(&config.Config{CacheSize: 1024})
+	t.Cleanup(c.Stop)
+	req := reqWithECS("direct-exact-source.example.", 1, 16, "198.51.0.0")
+	resp := reply(req, "192.0.2.11", 24)
+	replyECS := resp.IsEdns0().Option[0].(*dns.EDNS0_SUBNET)
+	replyECS.SourceNetmask = 16
+	q := req.Question[0]
+	for _, addr := range []string{"198.0.0.0/8", "0.0.0.0/0"} {
+		scope := netip.MustParsePrefix(addr)
+		key := CacheKey{Question: q, Scope: scope}.Hash()
+		c.store.SetFromResponseScoped(key, resp, scope, lease.Lease{})
+		if _, ok := c.store.LookupByKey(key); ok {
+			t.Fatalf("stored exact-source answer under broader scope %s", scope)
+		}
+	}
+	source := netip.MustParsePrefix("198.51.0.0/16")
+	c.store.SetFromResponseScoped(CacheKey{Question: q, Scope: source}.Hash(), resp, source, lease.Lease{})
+	if entry, _, _ := c.scopedLookup(q, false, source); entry == nil {
+		t.Fatal("direct scoped write missed on the same /16")
+	}
+	if entry, _, _ := c.scopedLookup(q, false, netip.MustParsePrefix("198.51.0.0/24")); entry != nil {
+		t.Fatal("direct scoped write reused the /16 answer on a /24")
+	}
+}
+
 // TestECSCache_BroaderScopeOnNormalClientHits pins the fifth-round
 // ultrareview P2 fix: when an authority returns a broader-than-min
 // SCOPE for a normal client (the common case, a /24 source with a
@@ -412,8 +509,7 @@ func TestECSCache_BroaderScopeOnNormalClientHits(t *testing.T) {
 	// Authority claims the answer is valid for the whole /20 around
 	// the client, even though the client itself sent a /24 source.
 	// RFC 7871 allows SCOPE wider than SOURCE (it's the authority
-	// saying "I'd give the same answer to a broader audience"); only
-	// SCOPE > SOURCE is the RFC violation that ClampScope clamps.
+	// saying "I'd give the same answer to a broader audience").
 	h := &echoHandler{aRecord: "10.1.2.3", scopeBits: 20}
 
 	// First /24 query inserts the /20 entry.

@@ -57,7 +57,7 @@ func (c *Cache) staleResponse(
 			}
 			want := CacheKey{Question: q, CD: requestCD, Scope: scope}
 			entry, ok := c.store.LookupByKeyVerified(want.Hash(), want)
-			if !ok {
+			if !ok || !entry.matchesSource(clientScope) {
 				continue
 			}
 			if entry.remaining(now) > 0 {
