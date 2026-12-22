@@ -261,13 +261,13 @@ func rollingBuildSlices(layouts []rollingLayout, width int) []rollingSlice {
 
 const rollingInstallSortMemory = 8 << 20
 
-// BuildRolling installs name shards and ownership sidecars from canonical,
-// possibly unsorted LF-delimited owner streams. The install alone sorts whole
-// feeds on scratch storage; the streams and scratch runs are not retained.
+// BuildRolling installs canonical, possibly unsorted LF-delimited owner streams.
+// Sorted runs stay in memory if admitted, otherwise they go to scratch files.
+// A small first load can append a segment instead of rebuilding the base.
 // The new policy files are synced before returning the publishable manifest.
 // The caller must create the store directory before building.
 // Every build requires exclusive store ownership, serialized with sweeps.
-// A rebuild advances the predecessor's sequence and folds every slice through it.
+// A full rebuild advances the predecessor's sequence and folds every slice through it.
 func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owners map[string]func() (io.ReadCloser, error), previous *RollingManifest) (m RollingManifest, err error) {
 	var sequence uint64
 	if previous != nil {
@@ -307,6 +307,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		return m, err
 	}
 	files := rollingFiles{admitWrite: opt.AdmitWrite}
+	store := rollingRunStore{admitRun: opt.AdmitRun, admitWrite: opt.AdmitWrite}
 	defer func() {
 		err = errors.Join(err, os.RemoveAll(scratch))
 		if files.dir != nil {
@@ -332,7 +333,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		}
 		runs, err := sorter.sortRuns(ctx, rollingScanner(body, 4<<10), func(run int) string {
 			return runName(i, 0, run)
-		}, budget, opt.AdmitWrite, runBuffer)
+		}, budget, runBuffer, &store)
 		return runs, errors.Join(err, body.Close())
 	}
 	reduceOwner := func(r *ownerRuns, keep int) error {
@@ -340,17 +341,18 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 			return nil
 		}
 		sorter.release()
-		pass, count, _, err := reduceRuns(ctx, func(pass, run int) string {
+		pass, count, _, err := store.reduceRuns(ctx, func(pass, run int) string {
 			return runName(r.owner, r.pass+pass, run)
-		}, r.count, keep, fanIn, 4<<10, opt.AdmitWrite)
+		}, r.count, keep, fanIn, 4<<10)
 		if err == nil {
 			r.pass, r.count = r.pass+pass, count
 		}
 		return err
 	}
-	for i, id := range opt.Owners {
+	var named uint64
+	addOwner := func(i int, id string) error {
 		if err := context.Cause(ctx); err != nil {
-			return m, err
+			return err
 		}
 		body, openErr := owners[id]()
 		runs, err := sortOwner(i, body, openErr)
@@ -362,7 +364,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 				}
 				var readers [fanIn]*rollingKeyReader
 				return rollingReadMerged(ctx, readers[:candidate.count], func(run int) (*rollingKeyReader, uint64, error) {
-					it, err := rollingReadKeys(runName(i, candidate.pass, run), 4<<10)
+					it, err := store.open(runName(i, candidate.pass, run), 4<<10)
 					return it, 0, err
 				}, func(key []byte, _ uint64) error { return visit(key) })
 			})
@@ -370,8 +372,8 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		if err != nil && opt.RetryOwner != nil && ctx.Err() == nil {
 			if retained := opt.RetryOwner(id, err); retained != nil {
 				for run := range candidate.count {
-					if e := os.Remove(runName(i, candidate.pass, run)); e != nil {
-						return m, errors.Join(e, retained.Close())
+					if e := store.remove(runName(i, candidate.pass, run)); e != nil {
+						return errors.Join(e, retained.Close())
 					}
 				}
 				runs, err = sortOwner(i, retained, nil)
@@ -379,49 +381,98 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 			}
 		}
 		if err != nil {
-			return m, err
+			return err
 		}
 		if candidate.count == 0 {
-			continue
+			return nil
 		}
 		active = append(active, candidate)
+		named |= 1 << i
 		keep := min(fanIn, max(1, 2*fanIn/len(active)))
 		for j := range active {
 			if err := reduceOwner(&active[j], keep); err != nil {
-				return m, err
+				return err
 			}
 		}
+		return nil
 	}
-	sorter.release()
-	pathCount := 0
-	for _, r := range active {
-		pathCount += r.count
+	addOwners := func(mask uint64) error {
+		for i, id := range opt.Owners {
+			if mask&(1<<i) != 0 {
+				if err := addOwner(i, id); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
-	type ownerRun struct {
-		path string
-		bit  uint64
+	first := opt.FirstSegment
+	mask := ^uint64(0)
+	if first != nil {
+		mask = first.Owners
 	}
-	paths := make([]ownerRun, 0, pathCount)
-	for _, r := range active {
-		for i := range r.count {
-			paths = append(paths, ownerRun{runName(r.owner, r.pass, i), 1 << r.owner})
+	if err := addOwners(mask); err != nil {
+		return m, err
+	}
+	if opt.CheckBuild != nil {
+		if err := opt.CheckBuild(named); err != nil {
+			return m, err
 		}
 	}
-	// The sort arena has been released. Use a fraction of that budget for
-	// read-ahead, bounded across all retained runs.
-	readBuffer := max(4<<10, min(runBuffer, int(budget)/4/max(1, pathCount)))
-	readers := make([]*rollingKeyReader, len(paths))
-	read := func(visit func([]byte, uint64) error) error {
-		return rollingReadMerged(ctx, readers, func(i int) (*rollingKeyReader, uint64, error) {
-			run := paths[i]
-			it, err := rollingReadKeys(run.path, readBuffer)
-			return it, run.bit, err
-		}, visit)
+	prepare := func() func(func([]byte, uint64) error) error {
+		sorter.release()
+		pathCount := 0
+		for _, r := range active {
+			pathCount += r.count
+		}
+		type ownerRun struct {
+			path string
+			bit  uint64
+		}
+		paths := make([]ownerRun, 0, pathCount)
+		for _, r := range active {
+			for i := range r.count {
+				paths = append(paths, ownerRun{runName(r.owner, r.pass, i), 1 << r.owner})
+			}
+		}
+		// Reuse part of the sort budget for read-ahead across all runs.
+		readBuffer := max(4<<10, min(runBuffer, int(budget)/4/max(1, pathCount)))
+		readers := make([]*rollingKeyReader, len(paths))
+		return func(visit func([]byte, uint64) error) error {
+			return rollingReadMerged(ctx, readers, func(i int) (*rollingKeyReader, uint64, error) {
+				run := paths[i]
+				it, err := store.open(run.path, readBuffer)
+				return it, run.bit, err
+			}, visit)
+		}
+	}
+	read := prepare()
+	readFinal := func(visit func([]byte, uint64) error) error {
+		err := read(visit)
+		store.data = nil
+		return err
 	}
 	// The read phase merges the sorted runs to size the output partitions.
 	layouts, count, err := rollingLayouts(read)
 	if err != nil {
 		return m, err
+	}
+	if first != nil {
+		if count <= first.MaxKeys {
+			f := first.Base.BeginRefresh(workspace, opt.AdmitWrite)
+			return f.applyMerged(ctx, layouts, count, readFinal, rollingSyncFiles)
+		}
+		before := len(active)
+		if err := addOwners(^mask); err != nil {
+			return m, err
+		}
+		if len(active) != before {
+			read = prepare()
+			layouts, count, err = rollingLayouts(read)
+			if err != nil {
+				return m, err
+			}
+		}
 	}
 
 	// Open before writing so Linux's syncfs can report intervening writeback errors.
@@ -442,7 +493,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		}
 		return e
 	}
-	err = read(func(key []byte, mask uint64) error {
+	err = readFinal(func(key []byte, mask uint64) error {
 		if w.part == nil || psnID(key) != w.layout.id {
 			if e := finish(); e != nil {
 				return e
@@ -676,6 +727,11 @@ func (f *RollingRefresh) apply(ctx context.Context, changes []*RollingChange, sy
 	if err != nil {
 		return m, err
 	}
+	return f.applyMerged(ctx, layouts, n, read, syncFiles)
+}
+
+func (f *RollingRefresh) applyMerged(ctx context.Context, layouts []rollingLayout, n int, read func(func([]byte, uint64) error) error, syncFiles func(*os.File, []string) error) (m RollingManifest, err error) {
+	r := f.store
 
 	dir, err := os.Open(r.dir)
 	if err != nil {
@@ -1241,8 +1297,41 @@ func (s *rollingInstallSorter) release() {
 	}
 }
 
+type rollingRunStore struct {
+	data       map[string][]byte
+	held       int64
+	admitRun   func(held, size uint64) bool
+	admitWrite func(oldSize, newSize uint64) error
+}
+
+func (s *rollingRunStore) keep(path string, arena []byte, spans []span, size int) bool {
+	if s.admitRun == nil || !s.admitRun(uint64(s.held), uint64(size)) {
+		return false
+	}
+	if s.data == nil {
+		s.data = make(map[string][]byte)
+	}
+	buf := make([]byte, 0, size)
+	for _, p := range spans {
+		buf = le.AppendUint32(buf, p.end-p.start)
+		buf = append(buf, arena[p.start:p.end]...)
+	}
+	s.data[path] = buf
+	s.held += int64(size)
+	return true
+}
+
+func (s *rollingRunStore) remove(path string) error {
+	if data, ok := s.data[path]; ok {
+		s.held -= int64(len(data))
+		delete(s.data, path)
+		return nil
+	}
+	return os.Remove(path)
+}
+
 // sortRuns produces runs that are unique internally, not necessarily across runs.
-func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner, name func(int) string, memory int64, admit func(uint64, uint64) error, bufferSize int) (int, error) {
+func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner, name func(int) string, memory int64, bufferSize int, store *rollingRunStore) (int, error) {
 	if !scan.Scan() {
 		return 0, scan.Err()
 	}
@@ -1262,26 +1351,38 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 			return err
 		}
 		sortRunSpans(arena, spans, workers)
-		f, e := os.Create(name(runs)) //nolint:gosec // G304: generated run name inside the private build directory.
+		unique := spans[:0]
+		size := 0
+		var prev []byte
+		for _, p := range spans {
+			b := arena[p.start:p.end]
+			if prev != nil && bytes.Equal(prev, b) {
+				continue
+			}
+			unique = append(unique, p)
+			size += 4 + len(b)
+			prev = b
+		}
+		path := name(runs)
+		if store.keep(path, arena, unique, size) {
+			runs++
+			arena, spans = arena[:0], spans[:0]
+			return nil
+		}
+		f, e := os.Create(path) //nolint:gosec // G304: generated run name inside the private build directory.
 		if e != nil {
 			return e
 		}
-		w.Reset(admitRunWrites(f, admit))
-		var prev []byte
+		w.Reset(admitRunWrites(f, store.admitWrite))
 		var header [4]byte
-		for i, s := range spans {
+		for i, p := range unique {
 			if i&1023 == 0 && ctx.Err() != nil {
 				e = context.Cause(ctx)
 				break
 			}
-			b := arena[s.start:s.end]
-			if prev != nil && bytes.Equal(prev, b) {
-				continue
-			}
-			if e = writeRecord(w, b, &header); e != nil {
+			if e = writeRecord(w, arena[p.start:p.end], &header); e != nil {
 				break
 			}
-			prev = b
 		}
 		if e == nil {
 			e = w.Flush()
@@ -1304,15 +1405,15 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		}
 		b := scan.Bytes()
 		if len(b) > MaxKey {
-			return 0, fmt.Errorf("compactset: key exceeds %d bytes", MaxKey)
+			return runs, fmt.Errorf("compactset: key exceeds %d bytes", MaxKey)
 		}
 		if len(arena)+len(b) > cap(arena) || len(spans) == cap(spans) {
 			if err := flush(); err != nil {
-				return 0, err
+				return runs, err
 			}
 		}
 		if len(b) > cap(arena) {
-			return 0, fmt.Errorf("compactset: key exceeds sort chunk budget")
+			return runs, fmt.Errorf("compactset: key exceeds sort chunk budget")
 		}
 		start := len(arena)
 		arena = append(arena, b...)
@@ -1322,7 +1423,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		return runs, err
 	}
 	if err := flush(); err != nil {
-		return 0, err
+		return runs, err
 	}
 	return runs, nil
 }
@@ -1386,7 +1487,7 @@ func writeRecord(w io.Writer, b []byte, h *[4]byte) error {
 }
 
 // Reduce runs in numbered passes without retaining a list of all spill paths.
-func reduceRuns(ctx context.Context, name func(pass, run int) string, runs, keep, fan, bufSize int, admit func(uint64, uint64) error) (pass, remaining, records int, err error) {
+func (s *rollingRunStore) reduceRuns(ctx context.Context, name func(pass, run int) string, runs, keep, fan, bufSize int) (pass, remaining, records int, err error) {
 	for ; runs > keep; pass++ {
 		out := 0
 		for first := 0; first < runs; first += fan {
@@ -1398,12 +1499,12 @@ func reduceRuns(ctx context.Context, name func(pass, run int) string, runs, keep
 			for i := range paths {
 				paths[i] = name(pass, first+i)
 			}
-			records, err = mergeRuns(ctx, paths, name(pass+1, out), bufSize, admit)
+			records, err = s.mergeRuns(ctx, paths, name(pass+1, out), bufSize)
 			if err != nil {
 				return 0, 0, 0, err
 			}
 			for _, path := range paths {
-				if err := os.Remove(path); err != nil {
+				if err := s.remove(path); err != nil {
 					return 0, 0, 0, err
 				}
 			}
@@ -1414,17 +1515,17 @@ func reduceRuns(ctx context.Context, name func(pass, run int) string, runs, keep
 	return pass, runs, records, nil
 }
 
-func mergeRuns(ctx context.Context, paths []string, out string, bufSize int, admit func(uint64, uint64) error) (count int, err error) {
+func (s *rollingRunStore) mergeRuns(ctx context.Context, paths []string, out string, bufSize int) (count int, err error) {
 	f, err := os.Create(out) //nolint:gosec // G304: generated merge run in the private scratch directory.
 	if err != nil {
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	w := bufio.NewWriterSize(admitRunWrites(f, admit), bufSize)
+	w := bufio.NewWriterSize(admitRunWrites(f, s.admitWrite), bufSize)
 	var header [4]byte
 	var readers [fanIn]*rollingKeyReader
 	if err := rollingReadMerged(ctx, readers[:len(paths)], func(i int) (*rollingKeyReader, uint64, error) {
-		it, err := rollingReadKeys(paths[i], bufSize)
+		it, err := s.open(paths[i], bufSize)
 		return it, 0, err
 	}, func(key []byte, _ uint64) error {
 		count++
@@ -1509,6 +1610,7 @@ func (w *admittedRunWriter) Write(p []byte) (int, error) {
 // multi-owner merges. Readers reuse key and length storage across records.
 type rollingKeyReader struct {
 	key    []byte
+	packed []byte
 	valid  bool
 	err    error
 	file   *os.File
@@ -1520,9 +1622,11 @@ type rollingKeyReader struct {
 	ranges []rollingKeySet
 }
 
-func rollingReadKeys(path string, size int) (*rollingKeyReader, error) {
+func (s *rollingRunStore) open(path string, size int) (*rollingKeyReader, error) {
 	it := &rollingKeyReader{}
-	if err := it.openRun(path, size); err != nil {
+	if data, ok := s.data[path]; ok {
+		it.packed = data
+	} else if err := it.openRun(path, size); err != nil {
 		return nil, err
 	}
 	it.advance()
@@ -1569,6 +1673,11 @@ func (it *rollingKeyReader) advance() {
 }
 
 func (it *rollingKeyReader) advanceKey() {
+	if len(it.packed) != 0 {
+		end := 4 + le.Uint32(it.packed)
+		it.key, it.packed, it.valid = it.packed[4:end], it.packed[end:], true
+		return
+	}
 	if it.file == nil {
 		if len(it.spans) == 0 {
 			return

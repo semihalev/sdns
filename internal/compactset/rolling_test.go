@@ -89,6 +89,154 @@ func rollingTestInput(keys []string) string {
 	return strings.Join(keys, "\n") + "\n"
 }
 
+func TestRollingFirstRunStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runs     string // R for RAM, F for file; repeat for longer inputs
+		maxKeys  int
+		segments int
+	}{
+		{"ram-at-limit", "RR", 4, 1},
+		{"files", "FF", 4, 1},
+		{"accept-after-refusal", "FR", 4, 1},
+		{"merge", "RF", 5, 1},
+		{"retry", "RFR", 4, 1},
+		{"above-limit", "RR", 3, 0},
+		{"rejected", "FF", 4, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := RollingOptions{Dir: t.TempDir(), Owners: []string{"local", "a", "b"}}
+			local := []string{"local.", "both."}
+			old := rollingTestBuild(t, opt, 128<<10, map[string][]string{"local": local, "a": nil, "b": nil})
+			base := rollingTestOpen(t, opt, old)
+			defer rollingTestClose(t, base)
+			opt.FirstSegment = &RollingFirstSegment{Base: base, Owners: 6, MaxKeys: tc.maxKeys}
+			aKey := "a."
+			a := "both.\nshared.\na.\na.\n"
+			if tc.name == "merge" {
+				aKey = strings.Repeat("a", 1024)
+				// Only the first run, kept in RAM, contains ram.
+				a = "ram.\nboth.\n" + strings.Repeat(aKey+"\n", 1200) + "shared.\n"
+			}
+			if tc.name == "retry" {
+				retained := a
+				a = "absent.\n"
+				opt.CheckOwner = func(id string, keys func(func([]byte) error) error) error {
+					if id == "a" {
+						return keys(func([]byte) error { return errors.New("reject candidate") })
+					}
+					return nil
+				}
+				opt.RetryOwner = func(string, error) io.ReadCloser { return io.NopCloser(strings.NewReader(retained)) }
+			}
+			var calls int
+			var written, refused uint64
+			opt.AdmitRun = func(held, size uint64) bool {
+				keep := tc.runs[calls%len(tc.runs)] == 'R'
+				calls++
+				if tc.name == "retry" && calls == 2 && held != 0 {
+					t.Errorf("held after retry = %d, want 0", held)
+				}
+				if !keep {
+					refused += size
+				}
+				return keep
+			}
+			opt.AdmitWrite = func(old, new uint64) error {
+				written += new - old
+				return nil
+			}
+			rejected := errors.New("reject build")
+			opt.CheckBuild = func(named uint64) error {
+				if named != 6 {
+					t.Errorf("named owners = %b, want 110", named)
+				}
+				if tc.name == "rejected" {
+					return rejected
+				}
+				if tc.name == "merge" {
+					if calls <= fanIn+1 {
+						t.Fatalf("too few runs for a merge: %d", calls)
+					}
+				} else if calls != len(tc.runs) || written != refused {
+					t.Errorf("%d offers, %d scratch bytes; want %d offers, %d bytes", calls, written, len(tc.runs), refused)
+				}
+				return nil
+			}
+			localOpens := 0
+			inputs := map[string]func() (io.ReadCloser, error){}
+			for id, body := range map[string]string{"local": rollingTestInput(local), "a": a, "b": "shared.\nb.\n"} {
+				inputs[id] = func() (io.ReadCloser, error) {
+					if id == "local" {
+						localOpens++
+					}
+					return io.NopCloser(strings.NewReader(body)), nil
+				}
+			}
+			m, err := BuildRolling(t.Context(), opt, 128<<10, inputs, &old)
+			wantOpens := 0
+			if tc.name == "above-limit" {
+				wantOpens = 1
+			}
+			if localOpens != wantOpens {
+				t.Errorf("local opened %d times, want %d", localOpens, wantOpens)
+			}
+			if tc.name == "rejected" {
+				if !errors.Is(err, rejected) {
+					t.Fatalf("build error = %v, want %v", err, rejected)
+				}
+				return
+			}
+			if err != nil || len(m.Segments) != tc.segments {
+				t.Fatalf("build: %v, segments %d, want %d", err, len(m.Segments), tc.segments)
+			}
+			r := rollingTestOpen(t, opt, m)
+			defer rollingTestClose(t, r)
+			if tc.name == "merge" && r.OwnerMask([]byte("ram.")) != 2 {
+				t.Error("merge lost key from RAM run")
+			}
+			for key, want := range map[string]uint64{"both.": 3, "shared.": 6, "local.": 1, aKey: 2, "b.": 4, "absent.": 0} {
+				if got := r.OwnerMask([]byte(key)); got != want {
+					t.Errorf("%s mask %d want %d", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+// Runs kept in memory must not shrink the segment's filter or force folds.
+func TestRollingKeptRunsLeaveWorkspace(t *testing.T) {
+	const workspace = 8 << 10
+	opt := RollingOptions{Dir: t.TempDir(), Owners: []string{"feed"}}
+	old := rollingTestBuild(t, opt, workspace, map[string][]string{"feed": nil})
+	base := rollingTestOpen(t, opt, old)
+	defer rollingTestClose(t, base)
+	var body strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&body, "%060d.example.\n", i)
+	}
+	opt.FirstSegment = &RollingFirstSegment{Base: base, Owners: 1, MaxKeys: 200}
+	var sizes, cursors [2]int
+	for i := range sizes {
+		var kept uint64
+		opt.AdmitRun = func(_, size uint64) bool {
+			kept += size
+			return i == 1
+		}
+		input := func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(body.String())), nil }
+		m, err := BuildRolling(t.Context(), opt, workspace, map[string]func() (io.ReadCloser, error){"feed": input}, &old)
+		if err != nil || len(m.Segments) != 1 || kept <= workspace {
+			t.Fatalf("build: %v, %d segments, %d sorted bytes", err, len(m.Segments), kept)
+		}
+		r := rollingTestOpen(t, opt, m)
+		sizes[i], cursors[i] = len(r.segments[0].data), m.Cursor
+		rollingTestClose(t, r)
+	}
+	if sizes[0] != sizes[1] || cursors[0] != cursors[1] {
+		t.Fatalf("segment sizes %v and cursors %v differ between runs on file and in memory", sizes, cursors)
+	}
+}
+
 func rollingTestBuild(t *testing.T, opt RollingOptions, workspace int64, owners map[string][]string) RollingManifest {
 	t.Helper()
 	readers := make(map[string]func() (io.ReadCloser, error), len(owners))

@@ -64,6 +64,12 @@ var (
 type RollingOptions struct {
 	Dir    string
 	Owners []string
+	// AdmitRun reports whether BuildRolling may keep a sorted run of size bytes
+	// in memory. held is what it already keeps; workspace does not include it.
+	// Refused runs, and all runs if AdmitRun is nil, go to scratch files.
+	AdmitRun func(held, size uint64) bool
+	// FirstSegment lets a small first load become one segment. See RollingFirstSegment.
+	FirstSegment *RollingFirstSegment
 	// AdmitWrite approves growth in a file's logical size before BuildRolling
 	// writes it, allowing the caller to account for blocks allocated on disk.
 	AdmitWrite func(oldSize, newSize uint64) error
@@ -74,6 +80,19 @@ type RollingOptions struct {
 	// keys visits the unique candidate keys and may only be called during
 	// CheckOwner. Each key is read-only and valid until the visitor returns.
 	CheckOwner func(id string, keys func(visit func([]byte) error) error) error
+	// CheckBuild sees which owners have names, as OwnerMask bits, before
+	// BuildRolling writes any policy file. An error stops the build.
+	// With FirstSegment, it sees only FirstSegment.Owners, even on a rebuild.
+	CheckBuild func(owners uint64) error
+}
+
+// RollingFirstSegment describes a store in which none of Owners has names yet.
+// Base must be the opened previous manifest, with the same directory and owner order.
+// The caller must leave all other owners unchanged.
+type RollingFirstSegment struct {
+	Base    *Rolling // the open predecessor
+	Owners  uint64   // OwnerMask bits of the owners being loaded
+	MaxKeys int      // more distinct keys than this rebuild the base
 }
 
 // rollingFile identifies a digest-verified immutable file by basename.
@@ -870,6 +889,17 @@ func (r *Rolling) OwnerCounts(ctx context.Context) (counts [64]int, err error) {
 		return nil
 	})
 	return counts, err
+}
+
+var errRollingNameFound = errors.New("name found")
+
+// HasNames reports whether any owner in the mask has a live name.
+func (r *Rolling) HasNames(ctx context.Context, owners uint64) (bool, error) {
+	err := r.walkRollingOwners(ctx, owners, func([]byte, uint64) error { return errRollingNameFound })
+	if errors.Is(err, errRollingNameFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 // IterateOwner visits the canonical keys owned by one source in the live view.

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -929,7 +930,7 @@ func TestCompactRefreshKeepsFailedFeed(t *testing.T) {
 			}
 			var err error
 			if mode == "rebuild" {
-				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
+				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit, false)
 			} else {
 				err = b.refreshCompact(true)
 			}
@@ -997,7 +998,7 @@ func TestCompactRefreshConfirmsLargeFeedShrink(t *testing.T) {
 			response.Store(1)
 			var err error
 			if tc.rebuild {
-				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit)
+				err = b.buildRolling(true, 128<<20, compactFeedWorkingLimit, false)
 			} else {
 				err = b.refreshCompact(true)
 			}
@@ -1410,6 +1411,303 @@ func TestCompactColdStartDoesNotRetryPartialFeedFailure(t *testing.T) {
 	rollingExpect(t, b, true, "remote.test")
 	if bad, good := failed.Load(), healthy.Load(); bad != 1 || good != 1 {
 		t.Errorf("feed requests: failed = %d, healthy = %d; want one each", bad, good)
+	}
+}
+
+func largeCompactFeed(names int) string {
+	var feed strings.Builder
+	for i := range names {
+		fmt.Fprintf(&feed, "name-%06d.first-load.test\n", i)
+	}
+	return feed.String()
+}
+
+func truncatedCompactFeed(body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"rejected"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)+1))
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func newCompactFirstLoad(t *testing.T, feed http.HandlerFunc, paths ...string) *BlockList {
+	t.Helper()
+	server := httptest.NewServer(feed)
+	t.Cleanup(server.Close)
+	cfg := compactConfig(t)
+	cfg.Blocklist = []string{"configured.test"}
+	writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+	for _, path := range paths {
+		cfg.BlockLists = append(cfg.BlockLists, server.URL+path)
+	}
+	b := &BlockList{cfg: cfg, w: map[string]bool{}}
+	if _, err := b.initCompact(compactTestAdmission()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if !b.Set("api.test") {
+		t.Fatal("API add refused")
+	}
+	return b
+}
+
+func TestCompactBuildMemory(t *testing.T) {
+	const mib = 1 << 20
+	b := &BlockList{cfg: compactConfig(t), compact: &compactManager{admissionObserver: compactTestAdmission()}}
+	for _, tc := range []struct {
+		workspace, held, size uint64
+		keep                  bool
+	}{
+		{12, 0, 1, false},
+		{16, 2, 2, true},
+		{16, 2, 3, false},
+		{128, 63, 2, false},
+	} {
+		if got := b.keepRollingRun(tc.workspace*mib, tc.held*mib, tc.size*mib); got != tc.keep {
+			t.Errorf("%+v: kept = %t", tc, got)
+		}
+	}
+}
+
+func TestFirstSegmentLimit(t *testing.T) {
+	const names = 3_500_000
+	if got := firstSegmentLimit(0); got != rollingRefreshChurnLimit {
+		t.Errorf("limit %d without retained records", got)
+	}
+	for _, retained := range []uint64{0, 500_000, 960_000, 1 << 20, 1 << 21} {
+		limit := firstSegmentLimit(retained)
+		if open, build := rollingColdReserve(names, retained+uint64(limit)), rollingInstallMemory(names, 0); limit < 0 || limit > 0 && open > build {
+			t.Errorf("%d retained: limit %d needs %d bytes to open, %d to build", retained, limit, open, build)
+		}
+	}
+}
+
+func TestCompactFirstLoadSegmentLimit(t *testing.T) {
+	large := largeCompactFeed(rollingRefreshChurnLimit)
+	for extra := range 2 {
+		t.Run(strconv.Itoa(rollingRefreshChurnLimit+extra), func(t *testing.T) {
+			var a, z atomic.Int32
+			local := make(chan string, 1)
+			b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/a" {
+					a.Add(1)
+					_, _ = io.WriteString(w, large)
+					return
+				}
+				if z.Add(1) > 1 {
+					return
+				}
+				_, _ = io.WriteString(w, "name-000000.first-load.test\n")
+				if extra != 0 {
+					if err := os.WriteFile(<-local, []byte("changed.test\n"), 0o600); err != nil {
+						t.Error(err)
+					}
+					_, _ = io.WriteString(w, "extra.test\n")
+				}
+			}, "/a", "/z")
+			local <- filepath.Join(b.cfg.BlockListDir, "hosts")
+			if err := b.refreshCompact(true); err != nil {
+				t.Fatal(err)
+			}
+			m := b.compact.manifest.Rolling
+			if a.Load() != 1 || z.Load() != 1 || len(m.Segments) != 1-extra || m.Count != rollingRefreshChurnLimit+extra+1 {
+				t.Fatalf("requests %d/%d segments %d count %d", a.Load(), z.Load(), len(m.Segments), m.Count)
+			}
+			rollingExpect(t, b, true, "name-000000.first-load.test", "name-479999.first-load.test", "local.test")
+			rollingExpect(t, b, extra != 0, "extra.test")
+			if extra != 0 {
+				rollingExpect(t, b, false, "changed.test")
+				if err := b.refreshCompact(false); err != nil {
+					t.Fatal(err)
+				}
+				rollingExpect(t, b, true, "changed.test", "extra.test", "name-000000.first-load.test")
+				rollingExpect(t, b, false, "local.test")
+			}
+		})
+	}
+}
+
+func TestCompactFirstLoadWithoutNamesKeepsPolicy(t *testing.T) {
+	large := largeCompactFeed(120_000)
+	offline := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
+	for _, tc := range []struct {
+		name      string
+		feed      http.HandlerFunc
+		editLocal bool
+		etag      string
+		fails     bool
+	}{
+		{name: "offline", feed: offline, fails: true},
+		{name: "offline with local edit", feed: offline, editLocal: true, fails: true},
+		{name: "no names", feed: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("ETag", `"empty"`)
+			_, _ = io.WriteString(w, "# no rules\n")
+		}, etag: `"empty"`},
+		{name: "no names or validators", feed: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "# no rules\n") }},
+		{name: "truncated", feed: truncatedCompactFeed(large), fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				tc.feed(w, r)
+			}, "/")
+			c := b.compact
+			before, files := c.manifest.Rolling, compactRollingFiles(c.base)
+			// A pass that saves nothing must not ask for disk space.
+			var probes atomic.Int32
+			disk := c.admissionObserver.disk
+			c.admissionObserver.disk = func(dir string) (compactAdmissionDisk, error) {
+				probes.Add(1)
+				return disk(dir)
+			}
+			if tc.editLocal {
+				writeCompactLocal(t, b.cfg.BlockListDir, "edited.test\n")
+			}
+			if err := b.refreshCompact(true); (err != nil) != tc.fails || err != nil && !onlyCompactFeedFailures(err) {
+				t.Fatalf("refresh error = %v, want feed failure %t", err, tc.fails)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Errorf("pass made %d requests, want 1", n)
+			}
+			if tc.editLocal {
+				rollingExpect(t, b, true, "edited.test")
+				rollingExpect(t, b, false, "local.test")
+			} else {
+				rollingExpect(t, b, true, "local.test")
+				if c.manifest.Rolling != before || !maps.Equal(files, compactRollingFiles(c.base)) {
+					t.Error("refresh without feed names replaced the policy")
+				}
+				if tc.etag == "" && probes.Load() != 0 {
+					t.Error("refresh without feed names started a build")
+				}
+			}
+			rollingExpect(t, b, true, "configured.test", "api.test")
+			rollingExpect(t, b, false, "name-000000.first-load.test")
+			if got := c.manifest.RollingSourceMetadata[compactSourceID(b.cfg.BlockLists[0])].ETag; got != tc.etag {
+				t.Errorf("stored ETag = %q, want %q", got, tc.etag)
+			}
+			scratch, err := filepath.Glob(filepath.Join(c.dir, ".rolling-*"))
+			if err != nil || len(scratch) != 0 {
+				t.Errorf("scratch left behind: %v, %v", scratch, err)
+			}
+		})
+	}
+}
+
+func TestCompactFirstLoadBesideBrokenFeed(t *testing.T) {
+	large := largeCompactFeed(120_000)
+	for _, tc := range []struct {
+		name  string
+		body  string
+		fail  http.HandlerFunc
+		names bool
+	}{
+		{name: "refused beside names", body: "healthy.test\n", names: true},
+		{name: "refused beside no names", body: "# no rules\n"},
+		{name: "truncated beside names", body: "healthy.test\n", fail: truncatedCompactFeed(large), names: true},
+		{name: "truncated beside no names", body: "# no rules\n", fail: truncatedCompactFeed(large)},
+	} {
+		// Feeds are read in ID order. Break the one before and the one after
+		// the healthy feed.
+		for broken := range 2 {
+			t.Run(fmt.Sprintf("%s %d", tc.name, broken), func(t *testing.T) {
+				var requests [2]atomic.Int32
+				var order atomic.Pointer[[]string]
+				b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
+					i := slices.Index(*order.Load(), compactSourceID("http://"+r.Host+r.URL.Path))
+					requests[i].Add(1)
+					switch {
+					case i != broken:
+						w.Header().Set("ETag", `"healthy"`)
+						_, _ = io.WriteString(w, tc.body)
+					case tc.fail != nil:
+						tc.fail(w, r)
+					default:
+						w.WriteHeader(http.StatusTooManyRequests)
+					}
+				}, "/a", "/b", "/a")
+				before := b.compact.manifest.Rolling
+				ids := before.Owners[compactReservedOwners:]
+				order.Store(&ids)
+				if err := b.refreshCompact(true); err == nil || !onlyCompactFeedFailures(err) {
+					t.Fatalf("refresh error = %v, want only a feed failure", err)
+				}
+				rollingExpect(t, b, true, "local.test", "configured.test", "api.test")
+				rollingExpect(t, b, tc.names, "healthy.test")
+				rollingExpect(t, b, false, "name-000000.first-load.test")
+				if replaced := b.compact.manifest.Rolling != before; replaced != tc.names {
+					t.Errorf("policy replaced = %t, want %t", replaced, tc.names)
+				}
+				for i, id := range ids {
+					want := `"healthy"`
+					if i == broken {
+						want = ""
+					}
+					if got := b.compact.manifest.RollingSourceMetadata[id].ETag; got != want {
+						t.Errorf("feed %d stored ETag %q, want %q", i, got, want)
+					}
+					if n := requests[i].Load(); n != 1 {
+						t.Errorf("feed %d was requested %d times, want once", i, n)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCompactFirstLoadRetriesAfterLocalFailure(t *testing.T) {
+	var requests atomic.Int32
+	b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, "retry.test\n")
+	}, "/")
+	path := filepath.Join(b.cfg.BlockListDir, "dangling")
+	if err := os.Symlink(path+".missing", path); err != nil {
+		t.Skip(err)
+	}
+	if err := b.refreshCompact(true); err == nil || requests.Load() != 0 {
+		t.Fatal("expected local failure before any download")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.refreshCompact(true); err != nil || requests.Load() != 1 {
+		t.Fatalf("retry: %v, requests %d", err, requests.Load())
+	}
+	rollingExpect(t, b, true, "retry.test", "local.test")
+}
+
+func TestCompactFirstLoadRefusedForDiskSpace(t *testing.T) {
+	const capacity = 8 << 30
+	large := largeCompactFeed(120_000)
+	for _, tc := range []struct {
+		name      string
+		available uint64
+		want      string
+	}{
+		{name: "below reserve", available: 1 << 20, want: "usable free bytes below"},
+		{name: "segment exceeds budget", available: capacity/10 + compactManifestAllowance + 32<<10, want: "remaining above reserve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, large)
+			}, "/")
+			before := b.compact.manifest.Rolling
+			b.compact.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
+				return compactAdmissionDisk{available: tc.available, capacity: capacity, block: 4096}, nil
+			}
+			if err := b.refreshCompact(true); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refresh error = %v, want %q", err, tc.want)
+			}
+			if b.compact.manifest.Rolling != before {
+				t.Error("refused first load replaced the policy")
+			}
+			if !b.compact.feedSucceeded {
+				t.Error("startup would download the feed again")
+			}
+			rollingExpect(t, b, true, "local.test", "configured.test", "api.test")
+		})
 	}
 }
 
@@ -2469,5 +2767,38 @@ func TestCompactFeedErrorRedactsMalformedRedirect(t *testing.T) {
 	}
 	if got, want := err.Error(), "blocklists[1] "+strings.TrimPrefix(server.URL, "http://")+": feed request failed"; strings.Contains(got, secret) || !strings.Contains(got, want) {
 		t.Fatalf("redacted redirect error = %q; want %q without the token", got, want)
+	}
+}
+
+func TestCompactFirstLoadCancellation(t *testing.T) {
+	// The sockets cannot hold all of this, so the first load is reading by its end.
+	large := largeCompactFeed(600_000)
+	reading, canceled := make(chan struct{}), make(chan struct{})
+	b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, large)
+		_ = http.NewResponseController(w).Flush()
+		close(reading)
+		<-r.Context().Done()
+		close(canceled)
+	}, "/")
+	c := b.compact
+	before := c.manifest.Rolling
+	done := make(chan error, 1)
+	go func() { done <- b.refreshCompact(true) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	awaitCompactTest(t, ctx, reading, "the first load to read the feed")
+	c.cancelRefresh()
+	if err := awaitCompactTest(t, ctx, done, "refresh exit"); !errors.Is(err, context.Canceled) {
+		t.Errorf("refresh error = %v, want cancellation", err)
+	}
+	awaitCompactTest(t, ctx, canceled, "feed cancellation")
+	if c.manifest.Rolling != before {
+		t.Error("canceled first load replaced the policy")
+	}
+	rollingExpect(t, b, true, "local.test", "configured.test", "api.test")
+	rollingExpect(t, b, false, "name-000000.first-load.test")
+	if scratch, err := filepath.Glob(filepath.Join(c.dir, ".rolling-*")); err != nil || len(scratch) != 0 {
+		t.Errorf("scratch left behind: %v, %v", scratch, err)
 	}
 }

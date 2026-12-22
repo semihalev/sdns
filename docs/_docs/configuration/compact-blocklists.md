@@ -94,13 +94,23 @@ If the cgroup mount is absent or is not v2, or permissions prevent probing its
 limits, only `MemAvailable` applies.
 The checks estimate memory to prepare the update and reopen it later. They do
 not cap the process or account for future changes in available RAM. Mapped
-pages still use RAM when resident. If a delta is too large or does not fit in
-memory, sdns can try a streaming rebuild, which can fetch changed feeds again.
-If the replacement cannot be admitted, the existing policy stays active. If the
+pages still use RAM when resident.
+
+While no feed has stored names, sdns requests each feed at most once per pass.
+Normally, sdns stores up to 480,000 distinct names across all feeds as one
+update. Larger lists or local changes too large for an update cause sdns to
+build the full index.
+
+sdns keeps sorted names in RAM while space allows and writes the rest to
+temporary files. On Linux, the limit is up to 64 MiB, less if memory is
+short, and sdns checks free memory before keeping each part. On macOS, the
+limit is 64 MiB and sdns skips this check. Both systems check disk space.
+
+On later updates, if a delta is too large or does not fit in memory, sdns
+can try a streaming rebuild, which can fetch changed feeds again.
+If the replacement does not fit, the existing policy stays active. If the
 checkpoint itself cannot be opened at startup, sdns does not fall back to an
 empty list.
-On macOS, no system RAM probe or admission gate runs; the workspace budget is
-capped at 1 GiB. Filesystem space checks still apply.
 
 Before staging a candidate, sdns budgets its writes against usable free space
 on the compact filesystem, leaving the greater of 32 MiB or 10% of filesystem

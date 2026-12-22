@@ -157,6 +157,21 @@ func (c *compactManager) checkRollingReplacement(stage string, available, workin
 	return c.checkRollingMemory(stage, available, working, max(compactDeviceReserve, rollingColdReserve(names, retained)))
 }
 
+// Keep the sorter and its buffers outside the run budget.
+// On Linux, leave headroom for the next allocation.
+func (b *BlockList) keepRollingRun(workspace, held, size uint64) bool {
+	const scratch = 12 << 20
+	limit := min(64<<20, max(workspace, scratch)-scratch)
+	if held > limit || size > limit-held {
+		return false
+	}
+	if !compactRollingLinuxAdmission {
+		return true
+	}
+	free, err := b.compact.availableCompactMemory()
+	return err == nil && free >= compactDeviceReserve+2*size
+}
+
 // HTTP bodies may have no known length. Charge normalized input per buffered write.
 type rollingInstallInput struct {
 	manager   *compactManager
@@ -189,6 +204,13 @@ func (w rollingInstallWriter) Write(p []byte) (int, error) {
 
 func rollingInstallMemory(names, bytes uint64) uint64 {
 	return compactSizeAdd(rollingInstallWorkspace, max(compactSizeMul(4, names), bytes/8))
+}
+
+// firstSegmentLimit caps the names added as a segment on the first load.
+// Opening the store must not need more RAM than the build that wrote it.
+func firstSegmentLimit(retained uint64) int {
+	const records = (rollingInstallWorkspace - 8<<20) / 8                     // see rollingColdReserve
+	return int(min(rollingRefreshChurnLimit, records-min(retained, records))) //nolint:gosec // capped at 480,000
 }
 
 var errCompactFeedWorking = errors.New("compact feed exceeds transient working memory")
