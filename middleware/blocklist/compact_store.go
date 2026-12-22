@@ -802,6 +802,16 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	if err := b.publishRolling(&m, metadata, fingerprint, open); err != nil {
 		return err
 	}
+	if first {
+		// Save the first feed names now, so they survive an offline restart.
+		// After a failed save, wait as long as its retry would.
+		c.checkpointMu.Lock()
+		if soon := time.Now().Add(c.checkpointBackoff); soon.Before(c.checkpointDeadline) {
+			c.checkpointDeadline = soon
+			c.wakeCheckpoint()
+		}
+		c.checkpointMu.Unlock()
+	}
 	zlog.Info(message, "revision", m.Sequence, "rolling_keys", m.Count, "sort_memory_bytes", memoryBytes, "sort_disk_bytes", diskBytes)
 	return errors.Join(feedErrors...)
 }

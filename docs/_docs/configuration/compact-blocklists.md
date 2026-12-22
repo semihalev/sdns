@@ -28,7 +28,7 @@ blocklist_compact = true
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
 | `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A startup pass in which no feed answers is retried a few times over about a minute. There is no periodic pass without remote URLs. |
-| `blocklist_checkpoint_window` | `"24h"` when enabled | Time before capturing uncheckpointed policy. Explicit `"0s"` makes it eligible for capture immediately; disk I/O still runs in the background. |
+| `blocklist_checkpoint_window` | `"24h"` when enabled | sdns starts saving the first downloaded names right away. This delay applies to later changes. Set `"0s"` for no delay. |
 | `blocklist_build_memory` | `"auto"` | RAM for sorted names during a build. `"auto"` uses up to 64 MiB. Set `"0"` to use temporary files or choose a whole number from `"1MiB"` to `"1024MiB"`. |
 
 Both durations must be nonnegative, and positive values require compact mode.
@@ -135,11 +135,16 @@ syncs the new files individually.
 
 ## Checkpoints and recovery
 
-First install and startup rebuilds after a change to feed URLs wait for a
-durable checkpoint before replacing the policy. Later changes can serve
-before they are checkpointed. The first uncheckpointed manifest
-change, including a metadata-only change, starts the window. Later changes
-do not extend its deadline. The window is not a guarantee that the checkpoint
+On first install, sdns saves the initial local rules before serving them.
+Startup rebuilds after a change to feed URLs also wait for a checkpoint.
+
+When sdns first stores downloaded names, it starts saving them in the
+background without waiting for the checkpoint window. A restart in the
+first moments can still lose them.
+
+Later changes can take effect before they are saved. The first unsaved
+change, even to feed metadata alone, starts the window. Later changes do
+not extend its deadline. The window is not a guarantee that the checkpoint
 will finish by then. A recoverable write failure leaves the previous checkpoint
 in place. Failed checkpoint writes and API folds each retry after one second,
 doubling up to five minutes, independently of the checkpoint window. An

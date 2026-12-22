@@ -1534,6 +1534,70 @@ func TestCompactFirstLoadSegmentLimit(t *testing.T) {
 	}
 }
 
+func TestCompactFirstLoadCheckpoint(t *testing.T) {
+	for _, inflight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inflight=%t", inflight), func(t *testing.T) {
+			var requests atomic.Int32
+			b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				_, _ = io.WriteString(w, "one.test\ntwo.test\nedited.test\n")
+			}, "/")
+			writeCompactLocal(t, b.cfg.BlockListDir, "edited.test\nonly-local.test\n")
+			c := b.compact
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			committed := make(chan struct{}, 2)
+			c.syncDirectory = notifyCompactCommit(committed)
+			entered, resume := make(chan struct{}, 1), make(chan struct{})
+			if inflight {
+				if err := b.refreshCompact(false); err != nil {
+					t.Fatal(err)
+				}
+				c.checkpointDeadline = time.Now()
+				c.syncBeforeRename = func(dir *os.File) error {
+					select {
+					case entered <- struct{}{}:
+					case <-resume:
+						return dir.Sync()
+					}
+					select {
+					case <-resume:
+						return dir.Sync()
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+			startTestCompactCheckpoints(b)
+			if inflight {
+				awaitCompactTest(t, ctx, entered, "older checkpoint")
+			}
+			if err := b.refreshCompact(true); err != nil {
+				t.Fatal(err)
+			}
+			rollingExpect(t, b, true, "one.test", "edited.test", "configured.test", "api.test")
+			rollingExpect(t, b, false, "local.test")
+			if inflight {
+				close(resume)
+				awaitCompactTest(t, ctx, committed, "older commit")
+			}
+			awaitCompactTest(t, ctx, committed, "first feed commit")
+			reopened := reopenCompactFixture(t, b)
+			if n := len(reopened.compact.manifest.Rolling.Segments); n < 2 {
+				t.Fatalf("got %d segments, want at least the local and feed segments", n)
+			}
+			if mask := reopened.compact.base.OwnerMask([]byte("only-local.test.")); mask != 1<<compactLocalSlot {
+				t.Fatalf("local-only owner mask = %b, want %b", mask, 1<<compactLocalSlot)
+			}
+			rollingExpect(t, reopened, true, "edited.test", "one.test", "two.test", "api.test", "configured.test")
+			rollingExpect(t, reopened, false, "local.test")
+			if requests.Load() != 1 {
+				t.Fatalf("%d downloads", requests.Load())
+			}
+		})
+	}
+}
+
 func TestCompactFirstLoadWithoutNamesKeepsPolicy(t *testing.T) {
 	large := largeCompactFeed(120_000)
 	offline := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }

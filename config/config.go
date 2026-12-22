@@ -44,7 +44,9 @@ type Config struct {
 	// A positive interval must be at least one minute.
 	BlocklistRefreshInterval Duration `toml:"blocklist_refresh_interval"`
 
-	// BlocklistCheckpointWindow delays checkpoint capture after activation.
+	// BlocklistCheckpointWindow sets the delay before saving later changes.
+	// It defaults to 24h. Set "0s" for no delay. sdns starts saving the
+	// first downloaded names right away.
 	BlocklistCheckpointWindow Duration `toml:"blocklist_checkpoint_window"`
 
 	// BlocklistBuildMemory limits RAM for sorted names while sdns builds
@@ -1030,8 +1032,8 @@ blocklist_compact_dir = ""
 # Compact feed refresh delay between passes; zero limits refresh to startup.
 # A positive interval must be at least one minute.
 blocklist_refresh_interval = "0s"
-# Compact checkpoint delay; omitted defaults to 24h. Zero makes capture eligible
-# immediately; checkpointing remains asynchronous.
+# sdns starts saving the first downloaded names right away.
+# Later changes wait 24h by default. Set "0s" for no delay.
 # blocklist_checkpoint_window = "24h"
 # RAM for sorted names while sdns builds a compact blocklist, not total
 # sdns memory. "auto" uses up to 64 MiB. "0" uses temporary files.

@@ -72,7 +72,7 @@ The page that explains each top-level key is listed under
 | `blocklist_compact` | `false` | Use the persistent, disk-backed blocklist on Linux or Darwin; restart required |
 | `blocklist_compact_dir` | `""` | Compact index directory; empty uses `<directory>/blocklist-compact`. Must not overlap `blocklistdir`; restart required |
 | `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup; a positive duration waits this long after each pass. Periodic refresh requires remote URLs. Must be nonnegative; a positive value requires compact mode and must be at least one minute. Restart required |
-| `blocklist_checkpoint_window` | *(commented)* | Compact mode defaults to `"24h"` when omitted; `"0s"` makes uncheckpointed policy eligible for capture immediately. Must be nonnegative; a positive value requires compact mode. Restart required |
+| `blocklist_checkpoint_window` | *(commented)* | sdns starts saving the first downloaded names right away. Later changes wait `"24h"` by default. Set `"0s"` for no delay. Must be nonnegative; a positive value requires compact mode. Restart required |
 | `blocklist_build_memory` | *(commented)* | RAM for sorted names during compact builds. Defaults to `"auto"` (up to 64 MiB). Use `"0"` for temporary files or set a whole number from `"1MiB"` to `"1024MiB"` to balance RAM use and flash writes. A positive limit requires compact mode. Linux still checks free memory. Does not limit total RAM or set the refresh interval. Restart required |
 | `blocklist` | `[]` | Manually blocked names |
 | `whitelist` | `[]` | Names the blocklist never blocks; RPZ policy still applies to them |
