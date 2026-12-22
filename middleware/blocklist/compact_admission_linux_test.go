@@ -179,6 +179,9 @@ func TestCompactFirstLoadRefusedForMemory(t *testing.T) {
 
 func TestCompactBuildMemorySamples(t *testing.T) {
 	b := compactFixture(t, compactConfig(t))
+	if err := b.cfg.BlocklistBuildMemory.UnmarshalText([]byte("64MiB")); err != nil {
+		t.Fatal(err)
+	}
 	const size = 2 << 20
 	free := uint64(compactDeviceReserve + 2*size)
 	var err error

@@ -157,11 +157,14 @@ func (c *compactManager) checkRollingReplacement(stage string, available, workin
 	return c.checkRollingMemory(stage, available, working, max(compactDeviceReserve, rollingColdReserve(names, retained)))
 }
 
-// Keep the sorter and its buffers outside the run budget.
-// On Linux, leave headroom for the next allocation.
+// Keep the sorter and its buffers outside the automatic run budget.
+// Even a fixed limit must leave headroom for the next allocation on Linux.
 func (b *BlockList) keepRollingRun(workspace, held, size uint64) bool {
-	const scratch = 12 << 20
-	limit := min(64<<20, max(workspace, scratch)-scratch)
+	limit, fixed := b.cfg.BlocklistBuildMemory.Bytes()
+	if !fixed {
+		const scratch = 12 << 20
+		limit = min(64<<20, max(workspace, scratch)-scratch)
+	}
 	if held > limit || size > limit-held {
 		return false
 	}

@@ -1455,14 +1455,21 @@ func TestCompactBuildMemory(t *testing.T) {
 	const mib = 1 << 20
 	b := &BlockList{cfg: compactConfig(t), compact: &compactManager{admissionObserver: compactTestAdmission()}}
 	for _, tc := range []struct {
+		setting               string
 		workspace, held, size uint64
 		keep                  bool
 	}{
-		{12, 0, 1, false},
-		{16, 2, 2, true},
-		{16, 2, 3, false},
-		{128, 63, 2, false},
+		{"auto", 12, 0, 1, false},
+		{"auto", 16, 2, 2, true},
+		{"auto", 16, 2, 3, false},
+		{"auto", 128, 63, 2, false},
+		{"0", 128, 0, 1, false},
+		{"8MiB", 16, 6, 2, true},
+		{"8MiB", 128, 6, 3, false},
 	} {
+		if err := b.cfg.BlocklistBuildMemory.UnmarshalText([]byte(tc.setting)); err != nil {
+			t.Fatal(err)
+		}
 		if got := b.keepRollingRun(tc.workspace*mib, tc.held*mib, tc.size*mib); got != tc.keep {
 			t.Errorf("%+v: kept = %t", tc, got)
 		}
@@ -1536,8 +1543,9 @@ func TestCompactFirstLoadWithoutNamesKeepsPolicy(t *testing.T) {
 		editLocal bool
 		etag      string
 		fails     bool
+		filesOnly bool
 	}{
-		{name: "offline", feed: offline, fails: true},
+		{name: "offline with file sorting", feed: offline, fails: true, filesOnly: true},
 		{name: "offline with local edit", feed: offline, editLocal: true, fails: true},
 		{name: "no names", feed: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("ETag", `"empty"`)
@@ -1552,6 +1560,11 @@ func TestCompactFirstLoadWithoutNamesKeepsPolicy(t *testing.T) {
 				requests.Add(1)
 				tc.feed(w, r)
 			}, "/")
+			if tc.filesOnly {
+				if err := b.cfg.BlocklistBuildMemory.UnmarshalText([]byte("0")); err != nil {
+					t.Fatal(err)
+				}
+			}
 			c := b.compact
 			before, files := c.manifest.Rolling, compactRollingFiles(c.base)
 			// A pass that saves nothing must not ask for disk space.
