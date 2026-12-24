@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/sdns/middleware"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 )
 
 // dnssecWorkBudget adapts the request-tree recursion ledger and this

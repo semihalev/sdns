@@ -10,9 +10,9 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/config"
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/sdns/internal/dnsutil"
 	"github.com/semihalev/sdns/middleware"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 )
 
 // GHSA-9j6c-f37f-262f: a DNSKEY RRset is authenticated only by a
