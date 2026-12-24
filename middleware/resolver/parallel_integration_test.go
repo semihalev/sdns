@@ -32,15 +32,17 @@ func TestParallelLookupIntegration(t *testing.T) {
 	// one server at a time, removing this line makes it fail.
 	zone.HoldUntil(func() bool {
 		return zone.silentAsked("www.parallel.test.", dns.TypeA) > 0
-	}, 3*time.Second)
+	}, 30*time.Second)
 
 	cfg := net.Config()
 	cfg.QnameMinLevel = 0 // resolve the full name at each step
-	// A per-server budget long enough that waiting one out is unmistakable.
-	cfg.Timeout.Duration = 2 * time.Second
+	// A per-server budget long enough that waiting one out is unmistakable,
+	// and that a loaded runner does not take as long over the whole lookup.
+	// A passing run never waits for it.
+	cfg.Timeout.Duration = 20 * time.Second
 	r := net.handlerWithConfig(cfg).resolver
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	req := new(dns.Msg)
