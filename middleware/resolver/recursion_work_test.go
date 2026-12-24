@@ -329,26 +329,12 @@ func TestRecursionWorkOutboundRetryCap(t *testing.T) {
 	}
 	defer packet.Close()
 
-	var received atomic.Int32
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buf := make([]byte, dns.MaxMsgSize)
-		for {
-			if err := packet.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-				return
-			}
-			if _, _, err := packet.ReadFrom(buf); err != nil {
-				return
-			}
-			received.Add(1)
-		}
-	}()
-
 	ledger := enforceWorkLedger(2, 32)
 	r := &Resolver{
-		cfg:        &config.Config{},
-		netTimeout: 20 * time.Millisecond,
+		cfg: &config.Config{},
+		// Spent twice over. It also bounds the send, so it has to outlast
+		// a loaded runner's pause between setting the deadline and writing.
+		netTimeout: 250 * time.Millisecond,
 	}
 	req := new(dns.Msg)
 	req.SetQuestion("retry.example.", dns.TypeA)
@@ -363,16 +349,27 @@ func TestRecursionWorkOutboundRetryCap(t *testing.T) {
 		t.Fatalf("accepted retry attempts = %d, want exact cap 2", got)
 	}
 
-	deadline := time.Now().Add(time.Second)
-	for received.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// Every attempt has been sent by now and waits in the socket's queue,
+	// so it is counted here rather than by a reader racing the exchange.
+	// The two that must be there get a long wait, a third gets a short one.
+	received := 0
+	buf := make([]byte, dns.MaxMsgSize)
+	for received < 3 {
+		wait := 5 * time.Second
+		if received == 2 {
+			wait = 50 * time.Millisecond
+		}
+		if err := packet.SetReadDeadline(time.Now().Add(wait)); err != nil {
+			t.Fatalf("set read deadline: %v", err)
+		}
+		if _, _, err := packet.ReadFrom(buf); err != nil {
+			break
+		}
+		received++
 	}
-	if got := received.Load(); got != 2 {
-		t.Fatalf("wire retry attempts = %d, want 2", got)
+	if received != 2 {
+		t.Fatalf("wire retry attempts = %d, want 2", received)
 	}
-
-	_ = packet.Close()
-	<-done
 }
 
 func TestRecursionWorkSingleflightFollowersRegroupOnLeaderLimit(t *testing.T) {
