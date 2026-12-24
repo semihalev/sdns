@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
+	"github.com/semihalev/sdns/internal/dnssec"
 )
 
 func TestDenialProofWorkNSEC3MemoStaysPrivate(t *testing.T) {

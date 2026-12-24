@@ -24,9 +24,9 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/sdns/internal/emptyzones"
 	"github.com/semihalev/sdns/internal/rpz"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 )
 
 // Validate reports what is wrong with a loaded configuration.
