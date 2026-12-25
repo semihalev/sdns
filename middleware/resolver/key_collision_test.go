@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,9 +99,11 @@ func TestCollidingLookupsAreNotGrouped(t *testing.T) {
 		t.Fatal(err)
 	}
 	arrived, release, ready := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	// The resolver sends the question again when the held answer is late.
+	arrive := sync.OnceFunc(func() { close(arrived) })
 	srv := &dns.Server{PacketConn: conn, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		if q.Question[0].Name == collisionAttacker {
-			close(arrived)
+			arrive()
 			select {
 			case <-release:
 			case <-ctx.Done():
