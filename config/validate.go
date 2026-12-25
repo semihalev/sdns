@@ -451,6 +451,9 @@ func (c *Config) validateTrustAndIdentity(add func(string, ...any)) {
 			add("blocklist_refresh_interval must be 0s or at least 1m")
 		}
 	}
+	if limit, _ := c.BlocklistBuildMemory.Bytes(); limit > 0 && !c.BlocklistCompact {
+		add(`blocklist_build_memory requires blocklist_compact for a positive limit; otherwise use "auto" or "0"`)
+	}
 
 	// An empty blocklistdir is the normal case, not an unset one: the
 	// middleware fills it in under the working directory, and a plain file

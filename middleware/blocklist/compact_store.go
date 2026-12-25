@@ -530,6 +530,7 @@ const (
 )
 
 const compactAPIRemoveBit uint64 = 1 << compactAPIRemoveSlot
+const compactFeedOwners uint64 = 1<<64 - 1<<compactReservedOwners
 
 type compactRollingSourceMetadata struct {
 	ETag         string `json:",omitempty"`
@@ -647,54 +648,87 @@ func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, b
 	return nil
 }
 
-func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64) error {
+var errRollingNoFeedNames = compactFeedFailure{errors.New("no feed delivered any names")}
+
+func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64, first bool) error {
 	uris := b.cfg.BlockLists
 	c := b.compact
-	stage := "install"
+	stage, message := "install", "Compact blocklist installed"
 	previous := c.manifest.Rolling
-	if previous != nil {
-		stage = "rebuild"
+	if first {
+		stage, message = "first load", "Compact blocklist first load complete"
+	} else if previous != nil {
+		stage, message = "rebuild", "Compact blocklist rebuilt"
 	}
 	input := rollingInstallInput{manager: c, available: available}
-	opt := c.rollingOptions(uris)
-	admitWrite, err := c.rollingWriteAdmission(stage)
-	if err != nil {
-		return err
-	}
-	opt.AdmitWrite = admitWrite
 	ledger := rollingLedger(workspace)
 	fingerprint, err := b.compactLocalFingerprint(ledger)
 	if err != nil {
 		return err
 	}
+	opt := c.rollingOptions(uris)
+	if first {
+		// Empty or failed feeds may leave nothing to write.
+		var admitWrite func(uint64, uint64) error
+		opt.AdmitWrite = func(old, next uint64) error {
+			if admitWrite == nil {
+				var err error
+				admitWrite, err = c.rollingWriteAdmission(stage)
+				if err != nil {
+					return err
+				}
+			}
+			return admitWrite(old, next)
+		}
+	} else {
+		opt.AdmitWrite, err = c.rollingWriteAdmission(stage)
+		if err != nil {
+			return err
+		}
+	}
+	var memoryBytes, diskBytes uint64
+	opt.AdmitRun = func(used, size uint64) bool {
+		keep := b.keepRollingRun(workspace, used, size)
+		if keep {
+			memoryBytes += size
+		} else {
+			diskBytes += size
+		}
+		return keep
+	}
 	metadata := make(map[string]compactRollingSourceMetadata, len(uris))
 	owners := make(map[string]func() (io.ReadCloser, error), len(uris)+compactReservedOwners)
-	owners[compactRollingLocalOwner] = func() (io.ReadCloser, error) {
-		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
-			return b.emitRollingLocal(ctx, input.wrap(w), ledger, fingerprint)
-		}), nil
-	}
 	current := c.base
 	var feedErrors []error
 	var beforeFeed rollingInstallInput
 	var feedURI, feedID string
 	stored := func(id string) io.ReadCloser {
-		if previous == nil || !slices.Contains(previous.Owners, id) {
+		_, feed := c.manifest.RollingSourceMetadata[id]
+		if previous == nil || first && feed || !slices.Contains(previous.Owners, id) {
 			return io.NopCloser(strings.NewReader(""))
 		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
 			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
 		})
 	}
+	owners[compactRollingLocalOwner] = func() (io.ReadCloser, error) {
+		if opt.FirstSegment != nil {
+			// Keep the same local snapshot even if a large download forces a rebuild.
+			return stored(compactRollingLocalOwner), nil
+		}
+		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
+			return b.emitRollingLocal(ctx, input.wrap(w), ledger, fingerprint)
+		}), nil
+	}
 	for _, id := range [...]string{compactAPIAdd, compactAPIRemove} {
 		owners[id] = func() (io.ReadCloser, error) { return stored(id), nil }
 	}
 	if current != nil && refreshRemote {
-		// The rebuild fetches every feed again, so only its results count.
+		// Only this build's results count for the next shrink check.
 		c.pendingFeedShrinks = nil
 		ownerCount := c.rollingOwnerCount()
 		opt.CheckOwner = func(id string, keys func(func([]byte) error) error) error {
-			if id != feedID {
+			if first || id != feedID {
 				return nil
 			}
 			before, err := ownerCount(id)
@@ -716,6 +750,16 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			input = beforeFeed
 			metadata[id] = c.manifest.RollingSourceMetadata[id]
 			return stored(id)
+		}
+		if first && fingerprint == c.manifest.RollingLocalSHA {
+			_, retained := previous.RecordCounts()
+			opt.FirstSegment = &compactset.RollingFirstSegment{Base: current, Owners: compactFeedOwners, MaxKeys: firstSegmentLimit(retained)}
+			opt.CheckBuild = func(owners uint64) error {
+				if owners&compactFeedOwners == 0 {
+					return errRollingNoFeedNames
+				}
+				return nil
+			}
 		}
 	}
 	for _, uri := range uris {
@@ -744,6 +788,9 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		}
 	}
 	m, err := compactset.BuildRolling(c.refreshContext, opt, int64(workspace), owners, previous) //nolint:gosec // workspace is capped at 1 GiB
+	if errors.Is(err, errRollingNoFeedNames) && onlyCompactFeedFailures(err) {
+		return errors.Join(append(feedErrors, b.publishRollingMetadata(metadata, fingerprint))...)
+	}
 	if err != nil {
 		return err
 	}
@@ -755,16 +802,21 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	if err := b.publishRolling(&m, metadata, fingerprint, open); err != nil {
 		return err
 	}
-	if previous != nil {
-		zlog.Info("Compact blocklist rebuilt", "revision", m.Sequence, "rolling_keys", m.Count)
-	} else {
-		zlog.Info("Compact blocklist installed", "rolling_keys", m.Count)
+	if first {
+		// Save the first feed names now, so they survive an offline restart.
+		// After a failed save, wait as long as its retry would.
+		c.checkpointMu.Lock()
+		if soon := time.Now().Add(c.checkpointBackoff); soon.Before(c.checkpointDeadline) {
+			c.checkpointDeadline = soon
+			c.wakeCheckpoint()
+		}
+		c.checkpointMu.Unlock()
 	}
+	zlog.Info(message, "revision", m.Sequence, "rolling_keys", m.Count, "sort_memory_bytes", memoryBytes, "sort_disk_bytes", diskBytes)
 	return errors.Join(feedErrors...)
 }
 
-// A pass stages successful downloads and publishes at most one base generation.
-// A failed feed keeps its rules; a failed build leaves the active policy unchanged.
+// A failed feed keeps its rules. Local edits can take effect before the first download.
 func (b *BlockList) refreshRolling(refreshRemote bool) error {
 	c := b.compact
 	if c.closed {
@@ -792,9 +844,24 @@ func (b *BlockList) refreshRolling(refreshRemote bool) error {
 		_, err := b.refreshRollingDelta(nil)
 		return err
 	}
+	first := false
+	if len(uris) != 0 {
+		named, err := c.base.HasNames(c.refreshContext, compactFeedOwners)
+		if err != nil {
+			return err
+		}
+		first = !named
+		if first {
+			// Apply local edits first so the feed segment only changes feed bits.
+			uris = nil
+		}
+	}
 	failedLocalWorkspace, err := b.refreshRollingDelta(uris)
+	if err == nil && !first {
+		return nil
+	}
 	localExhausted := failedLocalWorkspace != 0 && errors.Is(err, errCompactFeedWorking)
-	if !localExhausted && !errors.Is(err, errRollingRAM) && !errors.Is(err, errRollingChurn) {
+	if err != nil && !localExhausted && !errors.Is(err, errRollingRAM) && !errors.Is(err, errRollingChurn) {
 		return err
 	}
 	if err := c.refreshContext.Err(); err != nil {
@@ -814,9 +881,11 @@ func (b *BlockList) refreshRolling(refreshRemote bool) error {
 		}
 		err = c.rollingRAMError("refresh", err)
 	}
-	zlog.Info("Rebuilding compact blocklist", "reason", err.Error())
+	if !first {
+		zlog.Info("Rebuilding compact blocklist", "reason", err.Error())
+	}
 	supersedesUndurable := c.manifest.Rolling != c.durable.manifest.Rolling
-	buildErr := b.buildRolling(refreshRemote, available, workspace)
+	buildErr := b.buildRolling(refreshRemote, available, workspace, first)
 	buildFailed := buildErr != nil && !onlyCompactFeedFailures(buildErr)
 	if buildFailed || supersedesUndurable {
 		c.sweepCompactFiles("rebuild", nil)
@@ -988,13 +1057,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		metadata[id] = transport
 	}
 	if len(changes) == 0 {
-		if localChanged || !maps.Equal(metadata, c.manifest.RollingSourceMetadata) {
-			if err := b.publishRolling(c.manifest.Rolling, metadata, fingerprint, nil); err != nil {
-				return 0, err
-			}
-		}
-		zlog.Debug("Compact blocklist refresh unchanged")
-		return 0, errors.Join(feedErrors...)
+		return 0, errors.Join(append(feedErrors, b.publishRollingMetadata(metadata, fingerprint))...)
 	}
 	if err := c.refreshContext.Err(); err != nil {
 		return 0, err
@@ -1011,6 +1074,18 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 	}
 	zlog.Info("Compact blocklist updated", "revision", m.Sequence, "rolling_keys", m.Count)
 	return 0, errors.Join(feedErrors...)
+}
+
+// publishRollingMetadata keeps the active policy and saves what else changed.
+func (b *BlockList) publishRollingMetadata(metadata map[string]compactRollingSourceMetadata, fingerprint string) error {
+	m := b.compact.manifest
+	if fingerprint != m.RollingLocalSHA || !maps.Equal(metadata, m.RollingSourceMetadata) {
+		if err := b.publishRolling(m.Rolling, metadata, fingerprint, nil); err != nil {
+			return err
+		}
+	}
+	zlog.Debug("Compact blocklist refresh unchanged")
+	return nil
 }
 
 func (b *BlockList) publishRolling(rolling *compactset.RollingManifest, metadata map[string]compactRollingSourceMetadata, fingerprint string, open func() (*compactset.Rolling, error)) (err error) {
