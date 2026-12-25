@@ -132,11 +132,11 @@ func TestPhoenixT2_NestedDelegationInheritsAncestorDeadline(t *testing.T) {
 	}
 
 	// Inspect the cached cuts (CD=1 bucket).
-	ghostDeleg, gerr := r.delegations.Get(cache.Key(dns.Question{Name: "ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true))
+	ghostDeleg, gerr := r.delegations.Get(cache.Key(dns.Question{Name: "ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true), "ghostzone.")
 	if gerr != nil {
 		t.Fatalf("ghostzone. delegation not cached: %v", gerr)
 	}
-	subDeleg, serr := r.delegations.Get(cache.Key(dns.Question{Name: "sub.ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true))
+	subDeleg, serr := r.delegations.Get(cache.Key(dns.Question{Name: "sub.ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true), "sub.ghostzone.")
 	if serr != nil {
 		t.Fatalf("sub.ghostzone. delegation not cached: %v", serr)
 	}
@@ -242,7 +242,7 @@ func TestPhoenixT2_CachedHitCarriesCurrentReferralDeadline(t *testing.T) {
 			// The concurrent insert: while our referral is on the wire, another
 			// resolution finishes and caches ghostzone. for 2h.
 			if r := rPtr.Load(); r != nil {
-				if _, err := r.delegations.Get(ghostKey); err != nil {
+				if _, err := r.delegations.Get(ghostKey, "ghostzone."); err != nil {
 					seeded := &authority.Servers{
 						Zone:            "ghostzone.",
 						CheckingDisable: true,
@@ -295,7 +295,7 @@ func TestPhoenixT2_CachedHitCarriesCurrentReferralDeadline(t *testing.T) {
 
 	// The cached branch must actually have been taken: the seeded 2h entry
 	// survives untouched (a fresh insert would have replaced it with ~3s).
-	ghostDeleg, gerr := r.delegations.Get(ghostKey)
+	ghostDeleg, gerr := r.delegations.Get(ghostKey, "ghostzone.")
 	if gerr != nil {
 		t.Fatalf("ghostzone. delegation not cached: %v", gerr)
 	}
@@ -306,7 +306,7 @@ func TestPhoenixT2_CachedHitCarriesCurrentReferralDeadline(t *testing.T) {
 
 	// The descent below the cached hit must carry the CURRENT 3s referral
 	// deadline, not the 2h cached lease.
-	subDeleg, serr := r.delegations.Get(cache.Key(dns.Question{Name: "sub.ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true))
+	subDeleg, serr := r.delegations.Get(cache.Key(dns.Question{Name: "sub.ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true), "sub.ghostzone.")
 	if serr != nil {
 		t.Fatalf("sub.ghostzone. delegation not cached: %v", serr)
 	}

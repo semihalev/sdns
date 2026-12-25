@@ -659,12 +659,17 @@ func (r *Resolver) groupLookup(ctx context.Context, rs *resolveState, req *dns.M
 	// validation runs per-caller on the copied response with each
 	// caller's own DS chain, so mixing parentDS into the key
 	// would fragment dedup without affecting correctness.
+	//
+	// The question is spelled out, not hashed, since a follower takes the
+	// leader's response as its own. The numbers come first and the name
+	// carries its length, so a "|" inside a name moves no boundary.
 	cd := byte('0')
 	if req.CheckingDisabled {
 		cd = '1'
 	}
-	key := strconv.FormatUint(cache.Key(q), 10) + "|" + servers.Zone +
-		"|" + string(cd) + "|" + strconv.FormatUint(servers.Fingerprint(), 10)
+	key := strconv.Itoa(int(q.Qtype)) + "|" + strconv.Itoa(int(q.Qclass)) +
+		"|" + string(cd) + "|" + strconv.FormatUint(servers.Fingerprint(), 10) +
+		"|" + strconv.Itoa(len(q.Name)) + "|" + strings.ToLower(q.Name) + "|" + servers.Zone
 
 	// ECS can change the upstream answer. Key by the wire prefix rather
 	// than the full address, so host bits don't split equivalent lookups.
@@ -1099,6 +1104,7 @@ type nsAddrs struct {
 // survived renumbering indefinitely, served for as long as nothing
 // happened to push it out.
 type glueEntry struct {
+	host      string // whose addresses these are
 	addrs     []netip.Addr
 	expiresAt int64
 	granted   time.Duration    // the lifetime it was stored with
@@ -1131,19 +1137,21 @@ func glueUntil(ttl uint32) time.Time {
 	return time.Now().Add(d)
 }
 
-// newGlueEntry is set's glue entry and the instant it runs out.
-func newGlueEntry(set nsAddrs) (*glueEntry, time.Time) {
+// newGlueEntry is host's glue entry for set and the instant it runs out.
+func newGlueEntry(host string, set nsAddrs) (*glueEntry, time.Time) {
 	until := glueUntil(set.ttl)
-	return &glueEntry{addrs: set.addrs, expiresAt: until.UnixNano(), granted: time.Until(until)}, until
+	return &glueEntry{host: host, addrs: set.addrs, expiresAt: until.UnixNano(), granted: time.Until(until)}, until
 }
 
-// glueGet reads one entry, expiring it lazily: a stale read deletes only
-// the exact entry it saw, so a fresh value published meanwhile survives.
-// The remaining TTL comes back with the addresses so a caller re-adding
-// them cannot stretch the original horizon.
-func glueGet(c *cache.Cache[*glueEntry], key uint64) ([]netip.Addr, uint32, bool) {
+// glueGet reads host's entry of type qtype, expiring it lazily: a stale read
+// deletes only the exact entry it saw, so a fresh value published meanwhile
+// survives. The remaining TTL comes back with the addresses so a caller
+// re-adding them cannot stretch the original horizon. An entry that
+// belongs to another host is a miss.
+func glueGet(c *cache.Cache[*glueEntry], host string, qtype uint16) ([]netip.Addr, uint32, bool) {
+	key := cache.Key(dns.Question{Name: host, Qtype: qtype, Qclass: dns.ClassINET})
 	entry, ok := c.Get(key)
-	if !ok {
+	if !ok || !dnsname.EqualFold(entry.host, host) {
 		return nil, 0, false
 	}
 	remaining := entry.expiresAt - time.Now().UnixNano()
@@ -1163,13 +1171,13 @@ func glueGet(c *cache.Cache[*glueEntry], key uint64) ([]netip.Addr, uint32, bool
 func (r *Resolver) addIPv4Cache(nsipv4 map[string]nsAddrs) {
 	for name, set := range nsipv4 {
 		key := cache.Key(dns.Question{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET})
-		e, until := newGlueEntry(set)
+		e, until := newGlueEntry(name, set)
 		r.glueV4.AddUntil(key, e, until)
 	}
 }
 
 func (r *Resolver) getIPv4Cache(name string) ([]netip.Addr, uint32, bool) {
-	return glueGet(r.glueV4, cache.Key(dns.Question{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}))
+	return glueGet(r.glueV4, name, dns.TypeA)
 }
 
 func (r *Resolver) removeIPv4Cache(name string) {
@@ -1179,13 +1187,13 @@ func (r *Resolver) removeIPv4Cache(name string) {
 func (r *Resolver) addIPv6Cache(nsipv6 map[string]nsAddrs) {
 	for name, set := range nsipv6 {
 		key := cache.Key(dns.Question{Name: name, Qtype: dns.TypeAAAA, Qclass: dns.ClassINET})
-		e, until := newGlueEntry(set)
+		e, until := newGlueEntry(name, set)
 		r.glueV6.AddUntil(key, e, until)
 	}
 }
 
 func (r *Resolver) getIPv6Cache(name string) ([]netip.Addr, uint32, bool) {
-	return glueGet(r.glueV6, cache.Key(dns.Question{Name: name, Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}))
+	return glueGet(r.glueV6, name, dns.TypeAAAA)
 }
 
 func (r *Resolver) removeIPv6Cache(name string) {
@@ -2742,7 +2750,7 @@ func (r *Resolver) searchCacheFor(q dns.Question, cd bool, origin string, refres
 	q.Qtype = dns.TypeNS // we should search NS type in cache
 	key := cache.Key(q, cd)
 
-	ns, err := r.delegations.Get(key)
+	ns, err := r.delegations.Get(key, q.Name)
 
 	if err == nil && refresh && refreshDue(ns, time.Now()) {
 		err = errRefreshDue
@@ -4518,11 +4526,11 @@ func (r *Resolver) processDelegation(ctx context.Context, rs *resolveState, resp
 	// nothing it learns is published in its place.
 	var renew *authority.Delegation
 	if t := rs.refresh; t != nil && key == t.key {
-		if cached, err := r.delegations.Get(key); err != nil || cached != t.from {
+		if cached, err := r.delegations.Get(key, q.Name); err != nil || cached != t.from {
 			return nil, errRefreshSuperseded
 		}
 		renew = t.from
-	} else if cached, err := r.delegations.Get(key); err == nil {
+	} else if cached, err := r.delegations.Get(key, q.Name); err == nil {
 		if rs.refresh != nil && refreshDue(cached, time.Now()) {
 			renew = cached
 		} else {

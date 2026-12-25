@@ -78,7 +78,7 @@ func TestLocalRootReferralBranch(t *testing.T) {
 	}
 
 	key := cache.Key(dns.Question{Name: "com.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, false)
-	if _, err := r.delegations.Get(key); err != nil {
+	if _, err := r.delegations.Get(key, "com."); err != nil {
 		t.Fatalf("delegation not stored: %v", err)
 	}
 

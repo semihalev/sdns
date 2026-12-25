@@ -306,10 +306,10 @@ func (h *DNSHandler) nsStats(req *dns.Msg) *dns.Msg {
 		nsQuestion := dns.Question{Name: q.Name, Qtype: dns.TypeNS, Qclass: dns.ClassINET}
 
 		// Try with current CD flag first
-		if ns, err := h.resolver.delegations.Get(cache.Key(nsQuestion, msg.CheckingDisabled)); err == nil {
+		if ns, err := h.resolver.delegations.Get(cache.Key(nsQuestion, msg.CheckingDisabled), q.Name); err == nil {
 			servers = ns.Servers
 			name = q.Name
-		} else if ns, err := h.resolver.delegations.Get(cache.Key(nsQuestion, !msg.CheckingDisabled)); err == nil {
+		} else if ns, err := h.resolver.delegations.Get(cache.Key(nsQuestion, !msg.CheckingDisabled), q.Name); err == nil {
 			// Try with opposite CD flag
 			servers = ns.Servers
 			name = q.Name

@@ -311,14 +311,14 @@ func (r *Resolver) installLocalRootReferral(
 	// installed again once removed.
 	var live *authority.Delegation
 	if t := rs.refresh; t != nil && key == t.key {
-		cur, err := r.delegations.Get(key)
+		cur, err := r.delegations.Get(key, tld)
 		if err != nil {
 			return false
 		}
 		live = cur
 		if cur == t.from && r.delegations.Renew(key, cur, ref.DS, servers, cut) {
 			t.renewed.Store(true)
-			if renewed, err := r.delegations.Get(key); err == nil {
+			if renewed, err := r.delegations.Get(key, tld); err == nil {
 				live = renewed
 			}
 		}
@@ -328,7 +328,7 @@ func (r *Resolver) installLocalRootReferral(
 			return false
 		}
 		if rs.refresh != nil && refreshDue(live, time.Now()) && r.delegations.Renew(key, live, ref.DS, servers, cut) {
-			if renewed, err := r.delegations.Get(key); err == nil {
+			if renewed, err := r.delegations.Get(key, tld); err == nil {
 				live = renewed
 			}
 		}

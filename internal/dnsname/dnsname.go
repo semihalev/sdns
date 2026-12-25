@@ -43,14 +43,14 @@ func CompareSuffix(a, b string) int {
 	for ; ca > 1; ca-- {
 		nextA, _ := dns.NextLabel(a, offA)
 		nextB, _ := dns.NextLabel(b, offB)
-		if equalFold(a[offA:nextA], b[offB:nextB]) {
+		if EqualFold(a[offA:nextA], b[offB:nextB]) {
 			n++
 		} else {
 			n = 0
 		}
 		offA, offB = nextA, nextB
 	}
-	if ca == 1 && equalFold(a[offA:], b[offB:]) {
+	if ca == 1 && EqualFold(a[offA:], b[offB:]) {
 		return n + 1
 	}
 	return 0
@@ -235,9 +235,10 @@ func decodeOctet(s string, i int) (byte, int) {
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
-// equalFold is the library's own label equality: same length, ASCII case
-// folded, nothing else.
-func equalFold(a, b string) bool {
+// EqualFold is the library's own label equality: same length, ASCII case
+// folded, nothing else. Over whole names it is the equality cache.Key hashes
+// by.
+func EqualFold(a, b string) bool {
 	if len(a) != len(b) {
 		return false
 	}

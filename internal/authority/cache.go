@@ -5,6 +5,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/internal/cache"
+	"github.com/semihalev/sdns/internal/dnsname"
 	"github.com/semihalev/sdns/internal/lease"
 )
 
@@ -60,11 +61,13 @@ func NewCache() *Cache {
 	return n
 }
 
-// (*Cache).Get returns the delegation entry for a key or an error.
-func (n *Cache) Get(key uint64) (*Delegation, error) {
+// (*Cache).Get returns the delegation entry for zone, held under key, or an
+// error. The key is a hash of the zone, not the zone itself, so an entry
+// stored for a different zone is not found.
+func (n *Cache) Get(key uint64, zone string) (*Delegation, error) {
 	d, ok := n.cache.Get(key)
 
-	if !ok {
+	if !ok || !dnsname.EqualFold(d.Servers.Zone, zone) {
 		return nil, cache.ErrCacheNotFound
 	}
 
@@ -130,7 +133,8 @@ func (n *Cache) admit(expiresAt lease.Lease) (lease.Lease, bool) {
 // under the segment write lock (AddIfAbsent), and the expired case replaces
 // exactly the expired value it examined (CompareAndSwap), so a real lease
 // published by a concurrent walk can never be displaced by the provisional
-// one racing it.
+// one racing it. An entry held for another zone is no delegation of
+// this one, and is replaced as an expired one is.
 //
 // It returns the delegation that is live under the key afterwards, the one
 // it stored, or the one that beat it. Callers that go on to use the
@@ -155,13 +159,13 @@ func (n *Cache) SetUntilIfAbsent(key uint64, dsSet []dns.RR, servers *Servers, e
 			// Lost the insert race; re-examine what landed.
 			continue
 		}
-		if !cur.Lease.Expired(n.now()) {
+		if dnsname.EqualFold(cur.Servers.Zone, servers.Zone) && !cur.Lease.Expired(n.now()) {
 			return cur
 		}
 		if n.cache.CompareAndSwapUntil(key, cur, d, leaseEnd(expiresAt)) {
 			return d
 		}
-		// The expired value was replaced under us; re-examine the newer one.
+		// The value was replaced under us; re-examine the newer one.
 	}
 }
 

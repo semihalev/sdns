@@ -108,7 +108,7 @@ func TestDelegationLeaseKeepsBothClocks(t *testing.T) {
 
 	within(t, "first answer's cut", resolve("www.sub.clock."))
 
-	child, err := r.delegations.Get(cache.Key(dns.Question{Name: "sub.clock.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true))
+	child, err := r.delegations.Get(cache.Key(dns.Question{Name: "sub.clock.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true), "sub.clock.")
 	if err != nil {
 		t.Fatalf("sub.clock. not cached: %v", err)
 	}

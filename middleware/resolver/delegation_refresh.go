@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/semihalev/sdns/internal/authority"
 	"github.com/semihalev/sdns/internal/cache"
+	"github.com/semihalev/sdns/internal/dnsname"
 	"github.com/semihalev/sdns/internal/dnsutil"
 	"github.com/semihalev/sdns/internal/metric"
 	"github.com/semihalev/sdns/middleware"
@@ -125,7 +126,7 @@ func (r *Resolver) maybeRefreshGlue(c *cache.Cache[*glueEntry], host string, qty
 		return
 	}
 	e, ok := c.Get(cache.Key(dns.Question{Name: host, Qtype: qtype, Qclass: dns.ClassINET}))
-	if !ok || !glueRefreshDue(e, time.Now()) || !e.mark.CompareAndSwapFlag(false, true) {
+	if !ok || !dnsname.EqualFold(e.host, host) || !glueRefreshDue(e, time.Now()) || !e.mark.CompareAndSwapFlag(false, true) {
 		return
 	}
 	counters := glueV4Refreshes
@@ -175,7 +176,7 @@ func (r *Resolver) refreshGlue(ctx context.Context, c *cache.Cache[*glueEntry], 
 	if !ok {
 		return false
 	}
-	renewed, until := newGlueEntry(nsAddrs{addrs: addrs, ttl: ttl})
+	renewed, until := newGlueEntry(host, nsAddrs{addrs: addrs, ttl: ttl})
 	return c.CompareAndSwapUntil(cache.Key(dns.Question{Name: host, Qtype: qtype, Qclass: dns.ClassINET}), e, renewed, until)
 }
 
@@ -215,7 +216,7 @@ func (r *Resolver) refreshDelegation(ctx context.Context, zone string, cd bool, 
 	}
 	// A job can wait in the lane; one whose entry is gone or replaced
 	// by then has nothing to ask the parent for.
-	if cur, err := r.delegations.Get(target.key); err != nil || cur != d {
+	if cur, err := r.delegations.Get(target.key, zone); err != nil || cur != d {
 		return false
 	}
 	if _, err := r.resolveRooted(ctx, req, r.cfg.Maxdepth, target); err != nil && !errors.Is(err, errRefreshDone) && debugLogEnabled() {
