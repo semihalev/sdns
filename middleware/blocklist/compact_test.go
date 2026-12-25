@@ -1483,7 +1483,11 @@ func TestFirstSegmentLimit(t *testing.T) {
 	}
 	for _, retained := range []uint64{0, 500_000, 960_000, 1 << 20, 1 << 21} {
 		limit := firstSegmentLimit(retained)
-		if open, build := rollingColdReserve(names, retained+uint64(limit)), rollingInstallMemory(names, 0); limit < 0 || limit > 0 && open > build {
+		if limit < 0 {
+			t.Errorf("%d retained: negative limit %d", retained, limit)
+			continue
+		}
+		if open, build := rollingColdReserve(names, retained+uint64(limit)), rollingInstallMemory(names, 0); limit > 0 && open > build {
 			t.Errorf("%d retained: limit %d needs %d bytes to open, %d to build", retained, limit, open, build)
 		}
 	}

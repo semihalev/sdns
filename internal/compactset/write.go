@@ -1299,13 +1299,13 @@ func (s *rollingInstallSorter) release() {
 
 type rollingRunStore struct {
 	data       map[string][]byte
-	held       int64
+	held       uint64
 	admitRun   func(held, size uint64) bool
 	admitWrite func(oldSize, newSize uint64) error
 }
 
-func (s *rollingRunStore) keep(path string, arena []byte, spans []span, size int) bool {
-	if s.admitRun == nil || !s.admitRun(uint64(s.held), uint64(size)) {
+func (s *rollingRunStore) keep(path string, arena []byte, spans []span, size uint64) bool {
+	if s.admitRun == nil || !s.admitRun(s.held, size) {
 		return false
 	}
 	if s.data == nil {
@@ -1317,13 +1317,13 @@ func (s *rollingRunStore) keep(path string, arena []byte, spans []span, size int
 		buf = append(buf, arena[p.start:p.end]...)
 	}
 	s.data[path] = buf
-	s.held += int64(size)
+	s.held += size
 	return true
 }
 
 func (s *rollingRunStore) remove(path string) error {
 	if data, ok := s.data[path]; ok {
-		s.held -= int64(len(data))
+		s.held -= uint64(len(data))
 		delete(s.data, path)
 		return nil
 	}
@@ -1352,7 +1352,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		}
 		sortRunSpans(arena, spans, workers)
 		unique := spans[:0]
-		size := 0
+		var size uint64
 		var prev []byte
 		for _, p := range spans {
 			b := arena[p.start:p.end]
@@ -1360,7 +1360,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 				continue
 			}
 			unique = append(unique, p)
-			size += 4 + len(b)
+			size += 4 + uint64(len(b))
 			prev = b
 		}
 		path := name(runs)
