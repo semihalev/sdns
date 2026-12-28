@@ -19,7 +19,6 @@ import (
 	"github.com/semihalev/sdns/config"
 	"github.com/semihalev/sdns/internal/atomicfile"
 	"github.com/semihalev/sdns/internal/compactset"
-	"github.com/semihalev/sdns/internal/dnsname"
 	"github.com/semihalev/zlog/v2"
 )
 
@@ -157,7 +156,7 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 	manifest, err := readCompactManifest(dir)
 	switch {
 	case err == nil:
-		if err = c.restoreCompactCheckpoint(manifest); err != nil {
+		if err = b.restoreCompactCheckpoint(manifest); err != nil {
 			return false, err
 		}
 	case !os.IsNotExist(err):
@@ -210,9 +209,60 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 	return installed, nil
 }
 
-func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest) error {
+func (b *BlockList) restoreCompactCheckpoint(manifest compactManifest) (err error) {
+	c := b.compact
 	if err := c.checkRollingManifest(manifest); err != nil {
 		return err
+	}
+	migrating := manifest.Rolling.Version == 4
+	var skipped int64
+	if migrating {
+		defer trimRollingHeap(rollingHeapBytes())
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("migrate compact store v4 to v5 (requires temporary space alongside old store): %w", err)
+			}
+		}()
+		c.manifest = manifest
+		if err = c.cleanupCompactFiles(false); err != nil {
+			return err
+		}
+		const stage = "migrate version 4"
+		available, workspace, e := c.admitRolling(admitInstall, stage)
+		if e != nil {
+			return e
+		}
+		names, retained := manifest.Rolling.RecordCounts()
+		if err = c.checkRollingReplacement(stage, available, rollingInstallMemory(names, 0), names, retained); err != nil {
+			return err
+		}
+		opt := compactset.RollingOptions{Dir: c.dir, Owners: manifest.Rolling.Owners}
+		opt.AdmitRun = func(held, size uint64) bool {
+			return b.keepRollingRun(workspace, held, size)
+		}
+		if opt.AdmitWrite, err = c.rollingWriteAdmission(stage); err != nil {
+			return err
+		}
+		next, e := compactset.MigrateV4(c.refreshContext, opt, int64(workspace), *manifest.Rolling) //nolint:gosec // workspace is capped at 1 GiB
+		if e != nil {
+			return e
+		}
+		// Until rename the old manifest owns the directory. If the final
+		// directory sync fails, either generation may be needed at restart.
+		original := manifest
+		defer func() {
+			if err == nil || errors.Is(err, errCompactUncertainCommit) {
+				return
+			}
+			if c.base != nil {
+				err = errors.Join(err, c.base.Close())
+				c.base = nil
+			}
+			c.manifest = original
+			err = errors.Join(err, c.cleanupCompactFiles(false))
+		}()
+		skipped = int64(manifest.Rolling.Count - next.Count)
+		manifest.Rolling = &next
 	}
 	for id, meta := range manifest.RollingSourceMetadata {
 		meta.ETag = compactHTTPETag(meta.ETag)
@@ -229,7 +279,7 @@ func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest) erro
 		return fmt.Errorf("open compact rolling policy: %w", err)
 	}
 	c.base = base
-	replayedBytes, err := c.replayJournals()
+	replayedBytes, err := c.replayJournals(&skipped)
 	if err != nil {
 		return err
 	}
@@ -242,6 +292,14 @@ func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest) erro
 		}
 		// Recounting tombstones touched every partition again after open.
 		base.ReleasePages()
+	}
+	if migrating {
+		if err = c.writeCompactManifest(manifest); err != nil {
+			return err
+		}
+	}
+	if skipped != 0 {
+		zlog.Warn("Skipped oversized legacy compact blocklist names", "skipped", skipped, "maximum_bytes", compactset.MaxKey)
 	}
 	c.durable = compactCheckpoint{manifest: manifest, files: compactRollingFiles(base)}
 	c.wakeFoldIfNeeded(replayedBytes)
@@ -344,27 +402,29 @@ func (b *BlockList) compactMatch(key []byte) bool {
 		return false
 	}
 	c := b.compact
-	if c.contains(key) {
-		return true
+	if c.closed {
+		return false
 	}
-	var scratch [dnsname.MaxPresentationLength + 2]byte
-	wildcard := scratch[:]
-	copy(wildcard, "*.")
-	for off := nextCompactLabel(key, 0); off < len(key); off = nextCompactLabel(key, off) {
-		suffix := key[off:]
-		if c.contains(suffix) {
-			return true
-		}
-		if len(suffix)+2 > len(wildcard) {
-			wildcard = make([]byte, len(suffix)+2)
-			copy(wildcard, "*.")
-		}
-		copy(wildcard[2:], suffix)
-		if c.contains(wildcard[:len(suffix)+2]) {
-			return true
-		}
+	return c.base.Match(key, func(off int, wildcard bool, mask uint64) bool { return c.matchRule(key[off:], wildcard, mask) })
+}
+
+func (c *compactManager) matchRule(suffix []byte, wildcard bool, mask uint64) bool {
+	if len(c.pending)+len(c.folding)+len(c.configured) == 0 {
+		return mask != 0 && mask&compactAPIRemoveBit == 0
 	}
-	return false
+	var buf [compactset.MaxKey + 2]byte
+	if wildcard {
+		buf[0], buf[1] = '*', '.'
+		copy(buf[2:], suffix)
+		suffix = buf[:len(suffix)+2]
+	}
+	if v, ok := c.pending[string(suffix)]; ok {
+		return v
+	}
+	if v, ok := c.folding[string(suffix)]; ok {
+		return v
+	}
+	return mask&compactAPIRemoveBit == 0 && (mask != 0 || c.configured[string(suffix)])
 }
 
 func (b *BlockList) compactMutate(keys []string, add bool) int {
@@ -389,7 +449,7 @@ func (b *BlockList) compactMutate(keys []string, add bool) int {
 		for (len(keys) > 0 || key != "") && len(batch) < compactDeltaLimit {
 			if key == "" {
 				key, keys = dns.CanonicalName(keys[0]), keys[1:]
-				if !compactJournalKeyFits(key) || !dns.IsFqdn(key) {
+				if !compactJournalKeyFits(key, compactset.MaxKey) || !dns.IsFqdn(key) {
 					key = ""
 					continue
 				}

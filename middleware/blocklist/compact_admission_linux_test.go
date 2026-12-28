@@ -148,8 +148,10 @@ func TestCompactRestartAdmissionCountsVerificationScratch(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"segments":[{"count":2048},{"count":0},{"count":4096}]}`), m); err != nil {
 		t.Fatal(err)
 	}
-	const needed uint64 = 2<<20 + names + 6144 + 2*3*65_535
-	budget := needed - 1
+	without := *m
+	without.Segments = nil
+	without.Count += 6144
+	budget := rollingOpenMemory(&without)
 	c := compactManager{
 		admissionObserver: compactAdmissionObserver{memory: func() (uint64, error) { return budget, nil }},
 		manifest:          compactManifest{Rolling: m},
@@ -157,7 +159,7 @@ func TestCompactRestartAdmissionCountsVerificationScratch(t *testing.T) {
 	if _, _, err := c.admitRolling(admitRestart, "restart"); !errors.Is(err, errRollingRAM) {
 		t.Fatalf("accepted restart without count-verification scratch: %v", err)
 	}
-	budget++
+	budget = rollingOpenMemory(m)
 	if _, _, err := c.admitRolling(admitRestart, "restart"); err != nil {
 		t.Fatalf("refused restart with sufficient scratch: %v", err)
 	}

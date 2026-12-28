@@ -109,7 +109,12 @@ func compactBlockRound(n, block uint64) uint64 {
 }
 
 const (
-	rollingInstallWorkspace      = 16 << 20
+	// A 1.07M-name install and rebuild peaked 31 MiB above startup in a
+	// 64 MiB cgroup. Allow 36 MiB there (over 15% spare): 28 MiB for the
+	// sorter, merge buffers and transient copies, plus the output below.
+	rollingInstallWorkspace = 28 << 20
+	// 16 MiB diff budget plus 8 MiB for streams, growth and a second
+	// view during API folds. Larger budgets share surplus memory only.
 	rollingRefreshWorkspace      = 24 << 20
 	rollingRefreshStoreWorkspace = 16 << 20
 	rollingRefreshChurnLimit     = 480_000
@@ -119,9 +124,12 @@ var errRollingRAM = errors.New("rolling memory admission")
 var errRollingChurn = errors.New("rolling delta change limit")
 
 // Opening an existing policy is not a replacement. Its startup scratch and
-// sparse index must fit, but the startup sample already charges the running
+// routing index must fit, but the startup sample already charges the running
 // process, and clean mapped verification pages can be reclaimed as it goes.
 func rollingOpenMemory(m *compactset.RollingManifest) uint64 {
+	// Two MiB covers model tables, at most 256 base accelerators, the
+	// 24-way routing index and validation buffers. Keep a byte per record
+	// for mapped data in addition to the concurrent recount cursors.
 	names, retained := m.RecordCounts()
 	return compactSizeAdd(2<<20+m.CountVerificationScratch(), compactSizeAdd(names, retained))
 }
@@ -129,11 +137,18 @@ func rollingOpenMemory(m *compactset.RollingManifest) uint64 {
 // Replacement workspace and cold-open reserve are alternative peaks. Both
 // must fit, but clean mapped pages can be reclaimed between stages.
 func rollingColdReserve(names, retained uint64) uint64 {
+	// Keep more than the startup estimate: 8 MiB for reopening the resolver
+	// plus half a base page working set and one segment pass (filter included).
 	return compactSizeAdd(8<<20, compactSizeAdd(compactSizeMul(names, 4), compactSizeMul(retained, 8)))
 }
 
 func rollingRefreshMemory(names, changes uint64) uint64 {
-	return compactSizeAdd(rollingRefreshWorkspace, compactSizeAdd(compactSizeMul(names, 8), compactSizeMul(changes, 90)))
+	// Reserve four bytes per name for bitmaps and resident slices, and
+	// 48 per change for two copies of a typical coded key and span, the
+	// segment, filter and growth. At 1.07M names and 176k changes this
+	// allows 36 MiB against 23 MiB measured above startup (4 MiB for
+	// folding 4096 edits). Larger diffs spill within the store budget.
+	return compactSizeAdd(rollingRefreshWorkspace, compactSizeAdd(compactSizeMul(names, 4), compactSizeMul(changes, 48)))
 }
 
 func (c *compactManager) checkRollingMemory(stage string, available, working, reserve uint64) error {
@@ -206,7 +221,10 @@ func (w rollingInstallWriter) Write(p []byte) (int, error) {
 }
 
 func rollingInstallMemory(names, bytes uint64) uint64 {
-	return compactSizeAdd(rollingInstallWorkspace, max(compactSizeMul(4, names), bytes/8))
+	// The page-rounded two-feed store took 6.7 bytes per name. Budget
+	// eight, or a quarter of the input for unusually long names. Sorting
+	// retains only admitted runs; these pages can be reclaimed after sync.
+	return compactSizeAdd(rollingInstallWorkspace, max(compactSizeMul(8, names), bytes/4))
 }
 
 // firstSegmentLimit caps the names added as a segment on the first load.

@@ -13,6 +13,12 @@ lists or if you do not want to manage a persistent index. Configured entries
 and the whitelist stay in memory. API edits are journaled and folded into the
 disk-backed store; edits not yet folded are also kept in memory.
 
+In a measured example with 1,071,767 names from two feeds, the base index
+used 6.5 MiB in 138 files (6.8 MiB rounded to 4 KiB pages), down from
+24.4 MiB of pages in the previous format. This is the index alone, not
+sdns’s total RAM use. Name lengths, shared suffixes, overlapping feeds and
+pending updates all affect the size.
+
 ```toml
 blocklist_compact = true
 # blocklist_compact_dir = "/var/lib/sdns/blocklist-compact"
@@ -42,9 +48,17 @@ existing directories. Startup checks again after creating the state directory,
 before creating the lock or policy files.
 Only one sdns process may use the directory; it holds an exclusive lock.
 Allow disk space for the active policy, the last durable checkpoint, a
-replacement and temporary sort or diff files. Incompatible or invalid
-checkpoints stop startup rather than being overwritten. Use a fresh directory
-if the format changes. If feed URLs change, restart to rebuild the checkpoint
+replacement and temporary sort or diff files.
+
+On first startup with a version 4 checkpoint (sdns 1.9.3), sdns converts it
+to version 5 without downloading feeds. It keeps the old files until the new
+checkpoint is saved. Make sure both versions and temporary files can fit at
+once. If memory or storage is insufficient, free resources and restart. Back
+up the whole directory before upgrading if you may need to downgrade; older
+versions cannot open the new checkpoint. Other incompatible or invalid
+checkpoints stop startup rather than being overwritten.
+
+If feed URLs change, restart to rebuild the checkpoint
 while keeping API edits, local rules and cached rules from feeds still
 configured. If rebuilding fails, sdns serves the old feed policy and pauses
 feed updates until a restart can rebuild the checkpoint.
@@ -59,7 +73,9 @@ files, including symlinks to those files. A dangling link anywhere in the tree
 or a root that is not a directory fails the scan rather than removing the
 current local rules. A rule in more than one source stays in the index until
 its last owner drops it.
-Malformed rows are skipped in remote feeds and local files. A remote response
+The compact index accepts names up to 1,024 bytes including the final dot,
+which covers escaped DNS names. Malformed or longer rows are skipped in
+remote feeds and local files. A remote response
 with malformed rows and no usable rules is rejected.
 Old copies saved by the map backend count as local rules too. Check for them
 before switching, or they can keep blocking entries that the remote feed has

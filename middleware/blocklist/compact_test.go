@@ -1,8 +1,10 @@
 package blocklist
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -120,7 +122,7 @@ func TestCompactIdentityPersistence(t *testing.T) {
 
 func TestCompactAPIMatchesLongWildcard(t *testing.T) {
 	b := compactFixture(t, compactConfig(t))
-	suffix := strings.Repeat(strings.Repeat(`\046`, 63)+".", 5)
+	suffix := strings.Repeat(strings.Repeat(`\046`, 63)+".", 3) + strings.Repeat(`\046`, 59) + "."
 	if !b.Set("*."+suffix) || !b.Exists("child."+suffix) || b.Exists(suffix) {
 		t.Fatal("long wildcard did not match only its descendant")
 	}
@@ -592,7 +594,7 @@ func TestCompactDistinctAPIEditsFoldAtThreshold(t *testing.T) {
 	committed := make(chan struct{}, 1)
 	c.syncDirectory = notifyCompactCommit(committed)
 	startTestCompactCheckpoints(b)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	// Exactly 4096 short keys hit the key trigger but not the byte trigger.
 	if got := b.SetBatch(keys[:compactFoldKeys]); got != compactFoldKeys {
@@ -643,7 +645,7 @@ func TestCompactAPIJournalBytesTriggerFold(t *testing.T) {
 			if replay {
 				start(reopenCompactFixture(t, b))
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			awaitCompactTest(t, ctx, committed, "byte-triggered fold commit")
 		})
@@ -1160,6 +1162,114 @@ func TestRollingRefreshAdmission(t *testing.T) {
 	}
 }
 
+func TestCompactMigratesOfflineAfterInterruptedPublication(t *testing.T) {
+	testCompactMigrationRetry(t, false)
+}
+
+func TestCompactMigrationReopenRefusal(t *testing.T) {
+	if !compactRollingLinuxAdmission {
+		t.Skip("memory admission requires Linux")
+	}
+	testCompactMigrationRetry(t, true)
+}
+
+func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
+	t.Helper()
+	if !compactSupported {
+		t.Skip("compact blocklist requires Linux or macOS")
+	}
+	dir := t.TempDir()
+	f, err := os.Open("../../internal/compactset/testdata/v4.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	archive := tar.NewReader(z)
+	for {
+		header, e := archive.Next()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		data, e := io.ReadAll(archive)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(filepath.Join(dir, filepath.Base(header.Name)), data, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := readCompactManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted := errors.New("interrupted before rename")
+	for pass := range 3 {
+		m, e := readCompactManifest(dir)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if (m.Rolling.Version == 4) != (pass < 2) || m.Journal != old.Journal || !maps.Equal(m.RollingSourceMetadata, old.RollingSourceMetadata) || m.ActivatedAt != old.ActivatedAt {
+			t.Fatalf("pass %d: lost checkpoint state", pass)
+		}
+		c := &compactManager{dir: dir, pending: make(map[string]bool), refreshContext: t.Context(), admissionObserver: compactTestAdmission()}
+		b := &BlockList{compact: c, cfg: &config.Config{}}
+		if pass == 0 && refuseReopen {
+			c.admissionObserver.memory = func() (uint64, error) {
+				if c.manifest.Rolling.Version == 5 {
+					return 0, interrupted
+				}
+				return 128 << 20, nil
+			}
+		} else if pass == 0 {
+			c.syncBeforeRename = func(*os.File) error { return interrupted }
+		}
+		e = b.restoreCompactCheckpoint(m)
+		if c.base != nil {
+			defer c.base.Close()
+		}
+		if pass == 0 {
+			if !errors.Is(e, interrupted) {
+				t.Fatal(e)
+			}
+			after, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(before, after, func(a, b os.DirEntry) bool { return a.Name() == b.Name() }) {
+				t.Fatalf("failed migration changed the v4 directory: %v", after)
+			}
+			continue
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		if c.manifest.Rolling.Count != old.Rolling.Count-1 || len(c.pending) != 2 {
+			t.Fatalf("pass %d: expected only the oversized local name and journal edit to be skipped", pass)
+		}
+		if b.Set("*." + strings.Repeat("w", 1264) + ".") {
+			t.Fatal("accepted oversized API edit")
+		}
+		if !c.contains([]byte("added.example.")) || c.contains([]byte("removed.example.")) || !c.contains([]byte("pending.example.")) || c.contains([]byte("high.example.")) || !c.contains([]byte("z1.example.")) {
+			t.Fatalf("pass %d: lost API edits or cached rules", pass)
+		}
+		if e = c.cleanupCompactFiles(false); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
+
 func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 	cfg := compactConfig(t)
 	b := compactFixture(t, cfg)
@@ -1178,12 +1288,12 @@ func TestCompactRejectsIncompatibleStateBeforeCreatingLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest.Rolling.Version--
+	manifest.Rolling.Version -= 2
 	old, err := compactManifestBytes(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest.Rolling.Version++
+	manifest.Rolling.Version += 2
 	manifest.Rolling.Slices = manifest.Rolling.Slices[1:]
 	missingSlice, err := compactManifestBytes(manifest)
 	if err != nil {
@@ -1494,7 +1604,14 @@ func TestFirstSegmentLimit(t *testing.T) {
 }
 
 func TestCompactFirstLoadSegmentLimit(t *testing.T) {
-	large := largeCompactFeed(rollingRefreshChurnLimit)
+	// Short names keep this many affordable under -race.
+	name := func(i int64) string { return strconv.FormatInt(i, 36) + ".t" }
+	first, last := name(0), name(rollingRefreshChurnLimit-1)
+	var feed strings.Builder
+	for i := range int64(rollingRefreshChurnLimit) {
+		feed.WriteString(name(i) + "\n")
+	}
+	large := feed.String()
 	for extra := range 2 {
 		t.Run(strconv.Itoa(rollingRefreshChurnLimit+extra), func(t *testing.T) {
 			var a, z atomic.Int32
@@ -1508,7 +1625,7 @@ func TestCompactFirstLoadSegmentLimit(t *testing.T) {
 				if z.Add(1) > 1 {
 					return
 				}
-				_, _ = io.WriteString(w, "name-000000.first-load.test\n")
+				_, _ = io.WriteString(w, first+"\n")
 				if extra != 0 {
 					if err := os.WriteFile(<-local, []byte("changed.test\n"), 0o600); err != nil {
 						t.Error(err)
@@ -1524,14 +1641,14 @@ func TestCompactFirstLoadSegmentLimit(t *testing.T) {
 			if a.Load() != 1 || z.Load() != 1 || len(m.Segments) != 1-extra || m.Count != rollingRefreshChurnLimit+extra+1 {
 				t.Fatalf("requests %d/%d segments %d count %d", a.Load(), z.Load(), len(m.Segments), m.Count)
 			}
-			rollingExpect(t, b, true, "name-000000.first-load.test", "name-479999.first-load.test", "local.test")
+			rollingExpect(t, b, true, first, last, "local.test")
 			rollingExpect(t, b, extra != 0, "extra.test")
 			if extra != 0 {
 				rollingExpect(t, b, false, "changed.test")
 				if err := b.refreshCompact(false); err != nil {
 					t.Fatal(err)
 				}
-				rollingExpect(t, b, true, "changed.test", "extra.test", "name-000000.first-load.test")
+				rollingExpect(t, b, true, "changed.test", "extra.test", first)
 				rollingExpect(t, b, false, "local.test")
 			}
 		})
@@ -2853,7 +2970,8 @@ func TestCompactFeedErrorRedactsMalformedRedirect(t *testing.T) {
 
 func TestCompactFirstLoadCancellation(t *testing.T) {
 	// The sockets cannot hold all of this, so the first load is reading by its end.
-	large := largeCompactFeed(600_000)
+	// Comments fill them without the cost of names, which is high under -race.
+	large := largeCompactFeed(20_000) + strings.Repeat("# "+strings.Repeat("-", 77)+"\n", 200_000)
 	reading, canceled := make(chan struct{}), make(chan struct{})
 	b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, large)

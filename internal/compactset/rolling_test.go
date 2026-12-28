@@ -116,7 +116,7 @@ func TestRollingFirstRunStorage(t *testing.T) {
 			if tc.name == "merge" {
 				aKey = strings.Repeat("a", 1024)
 				// Only the first run, kept in RAM, contains ram.
-				a = "ram.\nboth.\n" + strings.Repeat(aKey+"\n", 1200) + "shared.\n"
+				a = "ram.\nboth.\n" + strings.Repeat(aKey+"\n", 3000) + "shared.\n"
 			}
 			if tc.name == "retry" {
 				retained := a
@@ -213,7 +213,7 @@ func TestRollingKeptRunsLeaveWorkspace(t *testing.T) {
 	defer rollingTestClose(t, base)
 	var body strings.Builder
 	for i := range 200 {
-		fmt.Fprintf(&body, "%060d.example.\n", i)
+		fmt.Fprintf(&body, "%0120d.example.\n", i)
 	}
 	opt.FirstSegment = &RollingFirstSegment{Base: base, Owners: 1, MaxKeys: 200}
 	var sizes, cursors [2]int
@@ -300,7 +300,7 @@ func TestRollingRandomizedModel(t *testing.T) {
 	rng := rand.New(rand.NewPCG(29, 47)) //nolint:gosec // G404: deterministic test input.
 	keys := make([]string, 768)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("%c%c-name%d.example.", 'a'+rune(i%24), 'a'+rune(i/24%16), i)
+		keys[i] = fmt.Sprintf("name%d.example.%c%c.", i, 'a'+rune(i%24), 'a'+rune(i/24%16))
 		if i < len(keys)/2 {
 			// Exercise cold count verification in both sparse shards and
 			// dense shards with many independently seekable key blocks.
@@ -418,8 +418,8 @@ func TestRollingRejectsCorruption(t *testing.T) {
 	opt := RollingOptions{Dir: t.TempDir(), Owners: []string{"feed"}}
 	m := rollingTestBuild(t, opt, maxMemory, map[string][]string{"feed": {"base.example."}})
 	r := rollingTestOpen(t, opt, m)
-	populated := r.sliceFor(psnID([]byte("base.example.")))
-	part, mask := r.catalog[populated].entry(0).names()
+	populated := r.sliceFor(uint16(appendCode(nil, []byte("base.example."))[0]))
+	part := r.catalog[populated].entry(0).partName()
 	refresh := r.BeginRefresh(maxMemory, nil)
 	c := rollingTestDiff(t, refresh, "feed", []string{"base.example.", "zz-supplement.example."})
 	next := rollingTestApply(t, refresh, c)
@@ -435,8 +435,8 @@ func TestRollingRejectsCorruption(t *testing.T) {
 		}
 		t.Fatalf("expected rejection of a valid catalog assigned to the wrong slice, got %v", err)
 	}
-	for _, name := range []string{part, mask, m.Slices[1].Catalog.Name, next.Segments[0].Name} {
-		t.Run(strings.Split(name, "-")[1], func(t *testing.T) {
+	for _, name := range []string{part, m.Slices[1].Catalog.Name, next.Segments[0].Name} {
+		t.Run(strings.Split(name, "-")[2], func(t *testing.T) {
 			use := m
 			if name == next.Segments[0].Name {
 				use = next
@@ -638,7 +638,7 @@ func TestRollingSpillMatchesMemory(t *testing.T) {
 
 func TestRollingExactLookupAndAllocs(t *testing.T) {
 	long := "zz" + strings.Repeat("x", MaxKey-3)
-	keys := []string{"", "A", "a", "aa", "a\r", "a\x00", "a\x00a", "aabb.example.", "b.example.", long + "a", long + "b", "\xff"}
+	keys := []string{"A", "a", "aa", "a\r", "a\x00", "a\x00a", "aabb.example.", "b.example.", long + "a", long + "b", "\xff"}
 	slices.Sort(keys)
 	opt := RollingOptions{Dir: t.TempDir(), Owners: []string{"feed", "local"}}
 	m := rollingTestBuild(t, opt, maxMemory, map[string][]string{"feed": keys, "local": {"a"}})
@@ -656,7 +656,7 @@ func TestRollingExactLookupAndAllocs(t *testing.T) {
 			t.Fatalf("key len=%d got mask %b want %b", len(b), got, want)
 		}
 	}
-	newKeys := []string{"", "b.example.", "other.example.", long + "b", long + "c"}
+	newKeys := []string{"b.example.", "other.example.", long + "b", long + "c"}
 	refresh := r.BeginRefresh(maxMemory, nil)
 	c := rollingTestDiff(t, refresh, "feed", newKeys)
 	m = rollingTestApply(t, refresh, c)
@@ -666,7 +666,7 @@ func TestRollingExactLookupAndAllocs(t *testing.T) {
 	for _, tc := range []struct {
 		key  string
 		want uint64
-	}{{"", 1}, {"a", 2}, {"b.example.", 1}, {"other.example.", 1}, {long + "a", 0}, {long + "b", 1}, {long + "c", 1}, {"does-not-exist.", 0}} {
+	}{{"", 0}, {"a", 2}, {"b.example.", 1}, {"other.example.", 1}, {long + "a", 0}, {long + "b", 1}, {long + "c", 1}, {"does-not-exist.", 0}} {
 		key := []byte(tc.key)
 		if got := r.OwnerMask(key); got != tc.want {
 			t.Fatalf("lookup len=%d got mask %b want %b", len(key), got, tc.want)
@@ -684,7 +684,7 @@ func TestRollingParallelDiffCancelsOnRefusedWrite(t *testing.T) {
 	}
 	keys := make([]string, 1024)
 	for i := range keys {
-		keys[i] = fmt.Sprintf("%c%c-%04d.example.", 'a'+rune(i%8), 'a'+rune(i%16), i)
+		keys[i] = fmt.Sprintf("%04d.example.%c%c.", i, 'a'+rune(i%8), 'a'+rune(i%16))
 	}
 	m := rollingTestBuild(t, opt, maxMemory, map[string][]string{"a": keys})
 	r := rollingTestOpen(t, opt, m)
@@ -920,10 +920,10 @@ func TestRollingRebuildAdvancesSequence(t *testing.T) {
 }
 
 func TestRollingInstallEmptyOwnersDoNotReduceRunAllowance(t *testing.T) {
-	// At the minimum install budget, 6,000 distinct 128-byte keys fill
-	// twelve runs. Counting all three owners would force a merge at ten.
-	keys := make([]string, 6000)
+	// Size the feed for twelve runs: reducing the allowance to ten should
+	// force a merge, while the full fan-in should avoid it.
 	prefix := strings.Repeat("a", 124)
+	keys := make([]string, 12*(16<<10)/len(appendCode(nil, []byte(prefix+"0000"))))
 	for i := range keys {
 		keys[i] = fmt.Sprintf("%s%04d", prefix, len(keys)-1-i)
 	}
@@ -984,6 +984,6 @@ func TestRollingInstallEmptyOwnersDoNotReduceRunAllowance(t *testing.T) {
 }
 
 func testSliceFor(m RollingManifest, key string) int {
-	id := uint32(psnID([]byte(key)))
+	id := uint32(appendCode(nil, []byte(key))[0])
 	return slices.IndexFunc(m.Slices, func(s rollingSlice) bool { return id < s.End })
 }

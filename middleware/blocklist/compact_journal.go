@@ -23,7 +23,8 @@ const (
 	compactJournalTokenWidth    = 32
 	compactJournalSequenceWidth = 16
 	compactJournalFraming       = 2 // operation byte and newline
-	compactJournalReplayBuffer  = compactset.MaxKey + compactJournalFraming + 1
+	// A v5 manifest can still reference unfolded v4 journals.
+	compactJournalReplayBuffer = compactset.MaxV4Key + compactJournalFraming + 1
 )
 
 func compactJournalName(token string, sequence uint64) string {
@@ -58,7 +59,7 @@ func compactLowerHex(s string) bool {
 	return true
 }
 
-func (c *compactManager) replayJournals() (int64, error) {
+func (c *compactManager) replayJournals(skipped *int64) (int64, error) {
 	prefix, generation, _ := compactJournalGeneration(c.manifest.Journal)
 	entries, err := os.ReadDir(c.dir) // sorted by name, hence by generation
 	if err != nil {
@@ -82,7 +83,7 @@ func (c *compactManager) replayJournals() (int64, error) {
 		}
 		reader.Reset(f)
 		c.journalBytes = 0
-		err = c.replayJournal(reader, path)
+		err = c.replayJournal(reader, path, skipped)
 		if err := errors.Join(err, f.Close()); err != nil {
 			return 0, err
 		}
@@ -96,7 +97,7 @@ func (c *compactManager) replayJournals() (int64, error) {
 	return replayedBytes, nil
 }
 
-func (c *compactManager) replayJournal(reader *bufio.Reader, path string) (err error) {
+func (c *compactManager) replayJournal(reader *bufio.Reader, path string, skipped *int64) (err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("journal %q at byte %d: %w", path, c.journalBytes, err)
@@ -131,16 +132,20 @@ func (c *compactManager) replayJournal(reader *bufio.Reader, path string) (err e
 			return fmt.Errorf("invalid compact journal")
 		}
 		key := string(line[1:])
-		if !compactJournalKeyFits(key) || dns.CanonicalName(key) != key {
+		if !compactJournalKeyFits(key, compactset.MaxV4Key) || dns.CanonicalName(key) != key {
 			return fmt.Errorf("invalid compact journal key")
 		}
-		c.pending[key] = line[0] == '+'
+		if len(key) > compactset.MaxKey {
+			(*skipped)++
+		} else {
+			c.pending[key] = line[0] == '+'
+		}
 		c.journalBytes += int64(len(record))
 	}
 }
 
-func compactJournalKeyFits(key string) bool {
-	return len(key) <= compactset.MaxKey && !strings.ContainsAny(key, "\r\n")
+func compactJournalKeyFits(key string, limit int) bool {
+	return len(key) <= limit && !strings.ContainsAny(key, "\r\n")
 }
 
 func (c *compactManager) createJournal(name string) error {

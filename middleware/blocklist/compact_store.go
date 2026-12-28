@@ -488,6 +488,11 @@ func (c *compactManager) cleanupCompactFiles(closing bool) error {
 			}
 			continue
 		}
+		// A failed migration may leave new artifacts, but the v4 manifest
+		// and journal are still authoritative until the atomic switch.
+		if c.manifest.Rolling != nil && c.manifest.Rolling.Version == 4 && (compactset.IsV4Artifact(name) || strings.HasPrefix(name, compactJournalPrefix)) {
+			continue
+		}
 		prefix, _, isJournal := compactJournalGeneration(name)
 		retiredJournal := isJournal && (prefix != journalPrefix || name < journal)
 		owned := retiredJournal || compactset.IsArtifact(name) || !writingManifest && compactTempManifest(name)
@@ -559,7 +564,12 @@ func (c *compactManager) checkRollingManifest(m compactManifest) (err error) {
 		}
 	}()
 	if m.Rolling != nil {
-		if err := m.Rolling.CheckLayout(); err != nil {
+		if m.Rolling.Version == 4 {
+			err = compactset.CheckV4Layout(*m.Rolling)
+		} else {
+			err = m.Rolling.CheckLayout()
+		}
+		if err != nil {
 			return err
 		}
 	}
