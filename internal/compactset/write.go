@@ -1430,6 +1430,15 @@ func (it *rollingKeyReader) advance() {
 	}
 }
 
+// Once the first header byte has been read, EOF means a truncated record.
+func (it *rollingKeyReader) readRecordBytes(dst []byte) error {
+	_, err := io.ReadFull(it.input, dst)
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 func (it *rollingKeyReader) advanceKey() {
 	if it.input == nil {
 		if len(it.spans) == 0 {
@@ -1449,7 +1458,7 @@ func (it *rollingKeyReader) advanceKey() {
 	}
 	prefix, tail := int(h>>4), int(h&15)
 	if h == 0 {
-		if _, it.err = io.ReadFull(it.input, it.header[:]); it.err != nil {
+		if it.err = it.readRecordBytes(it.header[:]); it.err != nil {
 			return
 		}
 		prefix, tail = int(le.Uint16(it.header[:])), int(le.Uint16(it.header[2:]))
@@ -1459,6 +1468,6 @@ func (it *rollingKeyReader) advanceKey() {
 		return
 	}
 	it.key = slices.Grow(it.key[:prefix], tail)[:prefix+tail]
-	_, it.err = io.ReadFull(it.input, it.key[prefix:])
+	it.err = it.readRecordBytes(it.key[prefix:])
 	it.valid = it.err == nil
 }

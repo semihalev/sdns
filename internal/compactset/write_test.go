@@ -1,6 +1,9 @@
 package compactset
 
-import "testing"
+import (
+	"io"
+	"testing"
+)
 
 func TestInvalidPackedRuns(t *testing.T) {
 	for _, data := range [][]byte{
@@ -22,6 +25,19 @@ func TestInvalidPackedRuns(t *testing.T) {
 		}
 		if it.err == nil {
 			t.Fatalf("accepted malformed run %x", data)
+		}
+	}
+}
+
+func TestTruncatedPackedRecord(t *testing.T) {
+	for _, data := range [][]byte{{0}, {1}, {0, 0, 0, 16, 0}} {
+		store := rollingRunStore{data: map[string][]byte{"run": data}}
+		it, err := store.open("run", 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it.err != io.ErrUnexpectedEOF {
+			t.Fatalf("run %x: got %v, want unexpected EOF", data, it.err)
 		}
 	}
 }

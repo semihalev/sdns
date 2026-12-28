@@ -5,6 +5,7 @@ package compactset
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -667,6 +668,84 @@ func TestRollingApplyUnlinksFullyFoldedSegment(t *testing.T) {
 	})
 	if err != nil || len(m.Segments) != 0 || m.Count != 1 {
 		t.Fatalf("fully folded Apply: count %d, %d segments, error %v", m.Count, len(m.Segments), err)
+	}
+}
+
+func TestRollingCollectorGrowthBudget(t *testing.T) {
+	const budget = 64 << 10
+	var keys rollingKeySet
+	dir := t.TempDir()
+	z := rollingCollector{keys: &keys, budget: budget, scratch: func() (string, error) { return dir, nil }}
+	defer func() {
+		if err := z.closeRun(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := range 100 {
+		key := bytes.Repeat([]byte{byte(i)}, 1100)
+		oldArena, oldSpans := cap(keys.arena), cap(keys.spans)
+		if err := z.add(key); err != nil {
+			t.Fatal(err)
+		}
+		peak := keys.retainedBytes()
+		if cap(keys.arena) != oldArena {
+			peak += int64(oldArena)
+		}
+		if cap(keys.spans) != oldSpans {
+			peak += int64(oldSpans) * spanBytes
+		}
+		if peak > budget {
+			t.Fatalf("key %d: growth requires %d bytes, budget %d", i, peak, budget)
+		}
+	}
+}
+
+func TestRollingCollectorGroupsLongKeys(t *testing.T) {
+	const count = 100
+	for _, short := range []uint32{0, 527, 5000} {
+		t.Run(fmt.Sprint(short), func(t *testing.T) {
+			var keys rollingKeySet
+			dir := t.TempDir()
+			z := rollingCollector{keys: &keys, budget: 16 << 10, scratch: func() (string, error) { return dir, nil }}
+			defer func() {
+				if err := z.closeRun(); err != nil {
+					t.Error(err)
+				}
+			}()
+			for i := range short {
+				if err := z.add(binary.BigEndian.AppendUint32(nil, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := z.runs
+			for i := count; i > 0; i-- {
+				if err := z.add(bytes.Repeat([]byte{byte(i)}, maxCode)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if runs := z.runs - before; runs > count/2+2 {
+				t.Fatalf("%d descending long keys made %d runs", count, runs)
+			}
+		})
+	}
+}
+
+func TestRollingDiffSeenSkipsFoldedSegments(t *testing.T) {
+	r := Rolling{
+		baseCount: 8,
+		segments:  make([]rollingSegmentMap, 2),
+		m:         RollingManifest{Segments: []rollingSegment{{Count: 8192}, {Count: 16}}},
+		overlay:   []rollingOverlay{{segment: 1}, {segment: 1, run: 1}},
+	}
+	available := int64(64)
+	seen := r.diffSeen(&available)
+	if available != 61 || len(seen[1]) != 0 || len(seen[2]) != 2 {
+		t.Fatalf("bitmap sizes %d, %d; %d bytes left, want 0, 2 and 61", len(seen[1]), len(seen[2]), available)
+	}
+	available = 1
+	r.diffSeen(&available)
+	if available != 0 {
+		t.Fatalf("bitmap charge left %d bytes from a one-byte budget", available)
 	}
 }
 

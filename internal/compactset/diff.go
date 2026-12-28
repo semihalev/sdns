@@ -40,7 +40,7 @@ type RollingChange struct {
 	dir     string
 	// Adds and Removes count owner membership changes.
 	Adds, Removes int
-	// Kept counts distinct names present in both the snapshot and body.
+	// Kept counts distinct names in the body that already belong to this owner.
 	Kept int
 }
 
@@ -323,9 +323,10 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 		lo = hi
 		j.out = rollingCollector{keys: &c.ranges[i], scratch: scratch, tag: fmt.Sprintf("out-%d", i), admitWrite: admit}
 	}
-	budget := min(max(0, available)/int64(len(jobs)), int64(int(^uint(0)>>1))/2)
+	const scanBuffer = 64 << 10
+	budget := min(available/int64(len(jobs)), int64(int(^uint(0)>>1))/2)
 	if budget >= 32<<10 {
-		budget -= min(budget/3, r.diffScratchBudget())
+		budget -= min(budget/3, r.diffScratchBudget()+scanBuffer/int64(len(jobs)))
 	}
 	for i := range jobs {
 		jobs[i].out.budget = budget
@@ -334,7 +335,7 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 	// A feed often returns to the same block after visiting other TLDs.
 	// Keep independent positions, but never rely on monotonic input.
 	var positions [rollingIDs]diffPosition
-	scan := rollingScanner(body, 64<<10)
+	scan := rollingScanner(body, scanBuffer)
 	var buf [maxCode]byte
 	encoder := feedEncoder{m: nameModel()}
 	for n := 0; scan.Scan(); n++ {
@@ -399,9 +400,9 @@ func (r *Rolling) diffScratchBudget() int64 {
 	for _, p := range r.parts {
 		maxRuns = max(maxRuns, p.end-p.start)
 	}
-	// Allow for one base cursor, the scanner, and spill I/O. Very small
-	// budgets reserve a fraction instead of assuming every key is maximal.
-	return (int64(maxRuns)+2)*(maxCode+256) + 80<<10
+	// Each worker needs merge cursors and spill I/O. Only the scanner
+	// is shared by all workers.
+	return (int64(maxRuns)+2)*(maxCode+256) + 16<<10
 }
 
 // Split by record volume, including older versions that the merge visits.
@@ -439,14 +440,17 @@ func (r *Rolling) rollingDiffEnds() []int {
 // them after EOF, so even the bytes at range boundaries can be shared.
 func (r *Rolling) diffSeen(available *int64) []rollingSeen {
 	seen := make([]rollingSeen, len(r.segments)+1)
-	for i := range seen {
-		n := r.baseCount
-		if i > 0 {
-			n = int(r.m.Segments[i-1].Count)
-		}
+	allocate := func(n int) rollingSeen {
 		size := n/8 + (n%8+7)/8
-		seen[i] = make(rollingSeen, size)
-		*available -= int64(size)
+		*available = max(0, *available-int64(size))
+		return make(rollingSeen, size)
+	}
+	seen[0] = allocate(r.baseCount)
+	// The manifest can retain segments whose last run has already folded.
+	for _, o := range r.overlay {
+		if seen[o.segment+1] == nil {
+			seen[o.segment+1] = allocate(int(r.m.Segments[o.segment].Count))
+		}
 	}
 	return seen
 }
@@ -583,7 +587,6 @@ type rollingCollector struct {
 	count      int // records in the current run, or in the finished change set
 	file       *os.File
 	writer     *runWriter
-	last       []byte
 	maxRecord  int
 	admitWrite func(uint64, uint64) error
 }
@@ -598,54 +601,49 @@ func (z *rollingCollector) add(key []byte) error {
 		}
 		z.unsorted = cmp > 0
 	}
-	if c.required(key) > z.budget && len(c.spans) > 0 {
+	if !c.grow(key, z.budget) {
 		if err := z.flush(); err != nil {
 			return err
 		}
-	}
-	c.appendKey(key, z.budget)
-	if int64(len(key))+spanBytes > z.budget {
-		return z.flush()
-	}
-	return nil
-}
-
-func (c *rollingKeySet) required(key []byte) int64 {
-	return int64(max(cap(c.arena), len(c.arena)+len(key))) + spanBytes*int64(max(cap(c.spans), len(c.spans)+1))
-}
-
-func (c *rollingKeySet) appendKey(key []byte, limit int64) {
-	if len(c.arena)+len(key) > cap(c.arena) || len(c.spans) == cap(c.spans) {
-		c.grow(key, limit)
+		// Reuse the emptied buffers unless they are too small for two such
+		// keys, which could otherwise create one file per key.
+		if cap(c.arena) < 2*len(key) || cap(c.spans) < 2 {
+			c.arena, c.spans = nil, nil
+			c.grow(key, z.budget) // The spill budget fits at least two keys.
+		}
 	}
 	start := len(c.arena)
 	c.arena = append(c.arena, key...)
 	c.spans = append(c.spans, span{uint32(start), uint32(len(c.arena))}) //nolint:gosec // G115: arena length is capped by the refresh budget, at most MaxUint32.
+	return nil
 }
 
-func (c *rollingKeySet) grow(key []byte, limit int64) {
-	budget := max(limit, c.required(key))
-	grow := func(n int) int64 {
-		if n >= 4<<10 {
-			return int64(n) + int64(n)/2
-		}
-		return int64(n) + int64(n)/4
+// Both the old and replacement arrays are live while copying. Reserve the
+// minimum for both replacements before giving either one extra capacity.
+func (c *rollingKeySet) grow(key []byte, budget int64) bool {
+	space := budget - c.retainedBytes()
+	var arena, spans int64
+	if n := len(c.arena) + len(key); n > cap(c.arena) {
+		arena = int64(n)
 	}
-	start := len(c.arena)
-	n := start + len(key)
-	if n > cap(c.arena) {
-		limit := budget - spanBytes*int64(max(cap(c.spans), len(c.spans)+1))
-		buf := make([]byte, start, min(grow(n), limit))
+	if len(c.spans) == cap(c.spans) {
+		spans = spanBytes * int64(len(c.spans)+1)
+	}
+	if arena+spans > space {
+		return false
+	}
+	if arena != 0 {
+		buf := make([]byte, len(c.arena), min(max(256, 2*arena), space-spans))
+		space -= int64(cap(buf))
 		copy(buf, c.arena)
 		c.arena = buf
 	}
-	n = len(c.spans) + 1
-	if n > cap(c.spans) {
-		limit := (budget - int64(cap(c.arena))) / spanBytes
-		buf := make([]span, n-1, min(grow(n), limit))
+	if spans != 0 {
+		buf := make([]span, len(c.spans), min(max(16, 2*int64(cap(c.spans))), space/spanBytes))
 		copy(buf, c.spans)
 		c.spans = buf
 	}
+	return true
 }
 
 func (c *rollingKeySet) sort() {
@@ -664,9 +662,9 @@ func (z *rollingCollector) flush() (err error) {
 		if err != nil {
 			return err
 		}
-		// Permit one I/O buffer's worth of records once spilling has
-		// started; a zero budget must not create one file per key.
-		z.budget = max(z.budget, 4<<10)
+		// Once spilling has started, leave room for several of the
+		// longest keys; a zero budget must not create one file per key.
+		z.budget = max(z.budget, 16<<10)
 	}
 	if z.unsorted {
 		c.sort()
@@ -677,7 +675,7 @@ func (z *rollingCollector) flush() (err error) {
 	s := c.spans[0]
 	cmp := 1
 	if z.runs != 0 {
-		cmp = bytes.Compare(c.arena[s.start:s.end], z.last)
+		cmp = bytes.Compare(c.arena[s.start:s.end], z.writer.prev)
 	}
 	if z.runs == 0 || cmp < 0 {
 		if err = z.closeRun(); err != nil {
@@ -706,8 +704,6 @@ func (z *rollingCollector) flush() (err error) {
 			return err
 		}
 	}
-	s = c.spans[len(c.spans)-1]
-	z.last = append(z.last[:0], c.arena[s.start:s.end]...)
 	c.arena, c.spans = c.arena[:0], c.spans[:0]
 	z.unsorted = false
 	return nil
@@ -724,22 +720,20 @@ func (z *rollingCollector) closeRun() error {
 
 func (z *rollingCollector) finish(ctx context.Context) error {
 	c := z.keys
-	if z.runs == 0 {
+	if z.dir == "" {
 		if z.unsorted {
 			c.sort()
 		}
 		z.count = len(c.spans)
 		return nil
 	}
-	if len(c.spans) != 0 {
-		if err := z.flush(); err != nil {
-			return err
-		}
+	if err := z.flush(); err != nil {
+		return err
 	}
 	if err := z.closeRun(); err != nil {
 		return err
 	}
-	z.writer, z.last = nil, nil
+	z.writer = nil
 	c.arena, c.spans = nil, nil
 	// Use small I/O blocks under pressure. Two readers and one writer
 	// are the minimum working set for reducing a set of spill runs.
