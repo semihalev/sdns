@@ -498,6 +498,8 @@ func (r *Rolling) Reopen(ctx context.Context, m RollingManifest) (*Rolling, erro
 
 // privateManifest permits borrowing the manifest's slices and skipping the
 // recount: the manifest is the private result of applying the changes.
+// The builder releases the staged view's pages together with those of
+// the scanned predecessor after publication, not during the live scan.
 func openRolling(ctx context.Context, dir string, owners []string, m RollingManifest, previous *Rolling, privateManifest bool) (_ *Rolling, err error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
@@ -563,6 +565,9 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 		total += int(n)
 	}
 	r.base = make([]rollingRun, 0, total)
+	// Only a public manifest with segments may need base keys again for
+	// the union count. Neither indexing nor counting needs base masks.
+	recount := !privateManifest && len(m.Segments) != 0
 	var oldPart, oldSlice int
 	for i, c := range r.catalog {
 		if err := context.Cause(ctx); err != nil {
@@ -607,7 +612,15 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 			if err = r.openBasePart(ctx, p, old, oldMeta); err != nil {
 				return nil, err
 			}
+			run := &r.base[len(r.base)-1]
+			if !privateManifest && run.mapping.refs.Load() == 1 {
+				adviseDontNeed(run.masks)
+				if !recount {
+					adviseDontNeed(run.part.data)
+				}
+			}
 		}
+		adviseDontNeed(c.mapping.data)
 	}
 	r.segments = make([]rollingSegmentMap, 0, len(m.Segments))
 	for _, s := range m.Segments {
@@ -640,8 +653,34 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 		if count != int64(m.Count) {
 			return nil, fmt.Errorf("%w: manifest count %d, found %d", errRolling, m.Count, count)
 		}
+		// A standalone open only needs to discard newly verified pages.
+		if recount {
+			for i := range r.base {
+				if r.base[i].mapping.refs.Load() == 1 {
+					adviseDontNeed(r.base[i].part.data)
+				}
+			}
+		}
+		for i := range r.segments {
+			if r.segments[i].mapping.refs.Load() == 1 {
+				adviseDontNeed(r.segments[i].data)
+			}
+		}
 	}
 	return r, nil
+}
+
+// ReleasePages drops the pages touched by a full scan, including mappings
+// shared across views. Concurrent lookups can fault read-only pages back in
+// from the file cache. As with lookups, the caller must keep this view open.
+func (r *Rolling) ReleasePages() {
+	for i := range r.base {
+		adviseDontNeed(r.base[i].part.data)
+		adviseDontNeed(r.base[i].masks)
+	}
+	for i := range r.segments {
+		adviseDontNeed(r.segments[i].data)
+	}
 }
 
 func (r *Rolling) openBasePart(ctx context.Context, p rollingPartMeta, old *rollingRun, oldMeta rollingPartMeta) error {

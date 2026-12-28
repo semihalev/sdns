@@ -30,6 +30,10 @@ func adviseRandom(data []byte) {
 	_ = unix.Madvise(data, unix.MADV_RANDOM)
 }
 
+func adviseDontNeed(data []byte) {
+	_ = unix.Madvise(data, unix.MADV_DONTNEED)
+}
+
 func unmapFile(b []byte) error {
 	if !rollingMmapSupported {
 		return nil

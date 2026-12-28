@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"time"
@@ -650,7 +651,28 @@ func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, b
 
 var errRollingNoFeedNames = compactFeedFailure{errors.New("no feed delivered any names")}
 
+// Count heap pages still backed by the OS, including freed scratch that
+// the scavenger hasn't returned yet. Sampling doesn't force a collection.
+func rollingHeapBytes() uint64 {
+	s := [...]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+	}
+	metrics.Read(s[:])
+	return s[0].Value.Uint64() + s[1].Value.Uint64() + s[2].Value.Uint64()
+}
+
+// A full GC is expensive on routers. Only force one after a substantial
+// increase, once the builder and its temporary buffers are out of scope.
+func trimRollingHeap(before uint64) {
+	if rollingHeapBytes() >= before+8<<20 {
+		debug.FreeOSMemory()
+	}
+}
+
 func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64, first bool) error {
+	defer trimRollingHeap(rollingHeapBytes())
 	uris := b.cfg.BlockLists
 	c := b.compact
 	stage, message := "install", "Compact blocklist installed"
@@ -699,6 +721,14 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	metadata := make(map[string]compactRollingSourceMetadata, len(uris))
 	owners := make(map[string]func() (io.ReadCloser, error), len(uris)+compactReservedOwners)
 	current := c.base
+	if current != nil {
+		defer func() {
+			// A successful rebuild opens fresh mappings and closes current.
+			if c.base == current {
+				current.ReleasePages()
+			}
+		}()
+	}
 	var feedErrors []error
 	var beforeFeed rollingInstallInput
 	var feedURI, feedID string
@@ -930,6 +960,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 	if len(uris) == 0 && !localChanged {
 		return 0, nil
 	}
+	var before uint64
 	var refresh *compactset.RollingRefresh
 	metadata := c.manifest.RollingSourceMetadata
 	if len(uris) != 0 {
@@ -946,6 +977,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			if err != nil {
 				return err
 			}
+			before = rollingHeapBytes()
 			refresh = c.base.BeginRefresh(int64(workspace), admitWrite) //nolint:gosec // workspace is capped at 1 GiB
 		}
 		change, err := compactOwnerDiff(c.refreshContext, refresh, id, open())
@@ -978,8 +1010,18 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		for _, change := range changes {
 			closeErr = errors.Join(closeErr, change.Close())
 		}
-		if err != nil && !onlyCompactFeedFailures(err) || supersedesUndurable || closeErr != nil {
+		failed := err != nil && !onlyCompactFeedFailures(err)
+		if failed || supersedesUndurable || closeErr != nil {
 			c.sweepCompactFiles("refresh", closeErr)
+		}
+		if refresh != nil {
+			// Resolve the live view under c.mu: publication may have closed
+			// the predecessor, retaining only some of its mappings.
+			c.base.ReleasePages()
+		}
+		// A fallback rebuild already collects before admission.
+		if refresh != nil && !failed {
+			trimRollingHeap(before)
 		}
 	}()
 	if localChanged {

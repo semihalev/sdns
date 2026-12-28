@@ -242,6 +242,8 @@ func (b *BlockList) foldCompactEditsLocked() (err error) {
 			return err
 		}
 	}
+	defer trimRollingHeap(rollingHeapBytes())
+	defer func() { c.base.ReleasePages() }()
 	defer c.sweepCompactFiles("API fold", nil)
 
 	active, next, err := c.foldRolling(c.base, c.manifest, available, workspace, admit)

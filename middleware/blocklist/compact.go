@@ -240,6 +240,8 @@ func (c *compactManager) restoreCompactCheckpoint(manifest compactManifest) erro
 		if err := base.IterateOwner(c.refreshContext, compactAPIRemove, func([]byte) error { c.tombstones++; return nil }); err != nil {
 			return err
 		}
+		// Recounting tombstones touched every partition again after open.
+		base.ReleasePages()
 	}
 	c.durable = compactCheckpoint{manifest: manifest, files: compactRollingFiles(base)}
 	c.wakeFoldIfNeeded(replayedBytes)
