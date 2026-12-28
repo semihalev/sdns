@@ -31,11 +31,6 @@ func (r *Rolling) BeginRefresh(workspace int64, admitWrite func(oldSize, newSize
 	return &RollingRefresh{store: r, budget: rollingBudget(workspace), admitWrite: admitWrite}
 }
 
-const (
-	rollingDiffChunkMax  = 24 << 20
-	rollingDiffChunkSeed = 16 << 10
-)
-
 // RollingChange holds the unique changes for one full owner body, bound to the
 // refresh that produced it. Close releases its scratch after Apply, or if it
 // is discarded. Apply does not consume it.
@@ -46,6 +41,8 @@ type RollingChange struct {
 	dir     string
 	// Adds and Removes count owner membership changes.
 	Adds, Removes int
+	// Kept counts distinct names present in both the snapshot and body.
+	Kept int
 }
 
 // Close releases the diff's memory and removes its scratch files.
@@ -102,35 +99,28 @@ func (k *rollingKeySet) retainedBytes() int64 {
 	return int64(cap(k.arena)) + spanBytes*int64(cap(k.spans))
 }
 
-type rollingSeen struct {
-	start, end int
-	bits       []byte
+type rollingSeen []byte
+
+func (s rollingSeen) mark(i int) {
+	s[i/8] |= 1 << (i % 8)
 }
 
-func (s *rollingSeen) mark(index int) {
-	i := index - s.start
-	s.bits[i/8] |= 1 << (i % 8)
+func (s rollingSeen) has(i int) bool {
+	return s[i/8]&(1<<(i%8)) != 0
 }
 
-func (s *rollingSeen) has(index int) bool {
-	i := index - s.start
-	return s.bits[i/8]&(1<<(i%8)) != 0
-}
-
-func (s *rollingSeen) nextUnseen(ctx context.Context, index, end int) int {
-	i := index - s.start
-	last := end - s.start
-	if i < last {
-		b := ^s.bits[i/8] >> (i % 8)
+func (s rollingSeen) nextUnseen(ctx context.Context, i, end int) int {
+	if i < end {
+		b := ^s[i/8] >> (i % 8)
 		if b != 0 {
-			return min(end, index+bits.TrailingZeros8(b))
+			return min(end, i+bits.TrailingZeros8(b))
 		}
-		for j := i/8 + 1; j*8 < last; j++ {
+		for j := i/8 + 1; j <= (end-1)/8; j++ {
 			if j&4095 == 0 && ctx.Err() != nil {
 				return end
 			}
-			if b := ^s.bits[j]; b != 0 {
-				return min(end, s.start+j*8+bits.TrailingZeros8(b))
+			if b := ^s[j]; b != 0 {
+				return min(end, j*8+bits.TrailingZeros8(b))
 			}
 		}
 	}
@@ -147,25 +137,17 @@ func (c *rollingPartCursor) rewind(run rollingRun) {
 	c.run = run
 	c.pageCursor.rewind(&c.run.part)
 }
-func (c *rollingPartCursor) advanceUnseen(ctx context.Context, seen *rollingSeen) {
-	end := c.run.index + int(c.run.part.count)
-	target := seen.nextUnseen(ctx, c.run.index+c.index+1, end) - c.run.index
-	c.advanceTo(target)
-}
 
 // Only overlay runs enter the heap. Equal keys prefer the newer cursor,
 // including when its record is a tombstone. The larger base run is merged
 // separately so advancing it never touches the heap.
 type rollingPartMerge struct {
-	base          rollingPartCursor
-	cursors       []rollingPartCursor
-	heap          []int
-	shadowed      []rollingSeen
-	unseen        []rollingSeen
-	unseenContext context.Context
-	baseWon       bool
-	hasBase       bool
-	started       bool
+	base    rollingPartCursor
+	cursors []rollingPartCursor
+	heap    []int
+	baseWon bool
+	hasBase bool
+	started bool
 }
 
 func (m *rollingPartMerge) reset() {
@@ -181,23 +163,9 @@ func (m *rollingPartMerge) add(run rollingRun, source int) {
 	c := &m.cursors[i]
 	c.rewind(run)
 	c.source = source
-	m.step(c)
+	c.advance()
 	if !c.exhausted() {
 		m.heap = append(m.heap, i)
-	}
-}
-
-func (m *rollingPartMerge) step(c *rollingPartCursor) {
-	if m.unseen == nil {
-		c.advance()
-	} else {
-		c.advanceUnseen(m.unseenContext, &m.unseen[c.source])
-	}
-}
-
-func (m *rollingPartMerge) shadow(c *rollingPartCursor) {
-	if m.shadowed != nil {
-		m.shadowed[c.source].mark(c.run.index + c.index)
 	}
 }
 
@@ -224,7 +192,7 @@ func (m *rollingPartMerge) siftDown(i int) {
 // therefore be replaced with the last heap entry without sifting up.
 func (m *rollingPartMerge) advance(i int) {
 	c := &m.cursors[m.heap[i]]
-	m.step(c)
+	c.advance()
 	if c.exhausted() {
 		last := len(m.heap) - 1
 		m.heap[i] = m.heap[last]
@@ -244,7 +212,7 @@ func (m *rollingPartMerge) next() *rollingPartCursor {
 		}
 		m.started = true
 	case m.baseWon:
-		m.step(&m.base)
+		m.base.advance()
 		m.hasBase = !m.base.exhausted()
 	case len(m.heap) != 0:
 		// Keep the previous winner untouched until the consumer is done.
@@ -265,15 +233,13 @@ func (m *rollingPartMerge) next() *rollingPartCursor {
 			return &m.base
 		}
 		if cmp == 0 {
-			m.shadow(&m.base)
-			m.step(&m.base)
+			m.base.advance()
 			m.hasBase = !m.base.exhausted()
 		}
 	}
 	// A subtree can only contain another copy if its minimum is a copy.
 	for i := 1; i <= 2; i++ {
 		for i < len(m.heap) && bytes.Equal(winner.code, m.cursors[m.heap[i]].code) {
-			m.shadow(&m.cursors[m.heap[i]])
 			m.advance(i)
 		}
 	}
@@ -288,7 +254,7 @@ func (r *Rolling) mergePart(m *rollingPartMerge, p rollingLookup) {
 	}
 	if p.base >= 0 {
 		m.base.rewind(r.base[p.base])
-		m.step(&m.base)
+		m.base.advance()
 		m.hasBase = !m.base.exhausted()
 	}
 }
@@ -314,15 +280,9 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 	ends := r.rollingDiffEnds()
 	c.ranges = make([]rollingKeySet, len(ends))
 	type job struct {
-		chunk        rollingKeySet
-		merge        rollingPartMerge
-		out          rollingCollector
-		parts        []rollingLookup
-		seen         []rollingSeen
-		fullyScanned rollingSeen
-		limit        int64
-		unsorted     bool
-		removes      int
+		out     rollingCollector
+		parts   []rollingLookup
+		removes int
 	}
 	jobs := make([]job, len(ends))
 	defer func() {
@@ -355,103 +315,26 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 		}
 		return nil
 	}
-	var bitmapBytes int64
+	seen := r.diffSeen(&available)
 	lo := 0
 	for i, end := range ends {
 		hi := lo + sort.Search(len(r.parts)-lo, func(j int) bool { return int(r.parts[lo+j].id) >= end })
 		j := &jobs[i]
 		j.parts = r.parts[lo:hi]
 		lo = hi
-		j.seen = r.diffSeen(j.parts, &bitmapBytes)
-		j.fullyScanned.bits = make([]byte, (len(j.parts)+7)/8)
-		bitmapBytes += int64(len(j.fullyScanned.bits))
 		j.out = rollingCollector{keys: &c.ranges[i], scratch: scratch, tag: fmt.Sprintf("out-%d", i), admitWrite: admit}
 	}
-	budget := min(max(0, available-bitmapBytes)/int64(len(jobs)), int64(int(^uint(0)>>1))/2)
+	budget := min(max(0, available)/int64(len(jobs)), int64(int(^uint(0)>>1))/2)
 	if budget >= 32<<10 {
 		budget -= min(budget/3, r.diffScratchBudget())
 	}
 	for i := range jobs {
-		j := &jobs[i]
-		// Preserve room for the change set even while the next chunk is
-		// being read. At tiny budgets give most of the space to changes.
-		if budget < 4<<10 {
-			j.out.budget = budget - budget/8
-		} else {
-			j.out.budget = budget / 4
-		}
-		j.limit = budget - j.out.budget
-		if budget >= 1<<20 {
-			// Keep capacity out of the reusable input buffers for
-			// collected changes and transient allocations during growth.
-			j.limit = min(j.limit-budget/8, rollingDiffChunkMax/int64(len(jobs)))
-		}
-	}
-	parallel := func(active func(int) bool, work func(int) error) error {
-		var wg sync.WaitGroup
-		run := func(i int) {
-			if context.Cause(ctx) == nil {
-				if e := work(i); e != nil {
-					cancel(e)
-				}
-			}
-		}
-		first := -1
-		for i := range jobs {
-			if active != nil && !active(i) {
-				continue
-			}
-			if first < 0 {
-				first = i
-			} else {
-				wg.Go(func() { run(i) })
-			}
-		}
-		if first >= 0 {
-			run(first)
-		}
-		wg.Wait()
-		return context.Cause(ctx)
+		jobs[i].out.budget = budget
 	}
 	bit := uint64(1) << idx
-	chunked := false
-	join := func(final bool) error {
-		return parallel(func(i int) bool { return final || len(jobs[i].chunk.spans) != 0 }, func(i int) error {
-			j := &jobs[i]
-			if j.unsorted {
-				j.chunk.sortChunk()
-			}
-			remove := func(key []byte) error {
-				j.removes++
-				return j.out.add(key)
-			}
-			if err := r.diffJoin(ctx, &j.merge, j.parts, &j.chunk, bit, j.seen, &j.fullyScanned, final && !chunked, j.out.add, remove); err != nil {
-				return err
-			}
-			if final {
-				j.chunk = rollingKeySet{}
-				// Its backing arrays may remain resident until a GC;
-				// keep that capacity out of the collector's budget.
-				if budget >= 1<<20 {
-					j.out.budget = budget - j.limit - budget/8
-				} else {
-					j.out.budget = max(j.out.budget, budget)
-				}
-				if chunked {
-					return r.diffRemoves(ctx, &j.merge, j.parts, bit, j.seen, &j.fullyScanned, remove)
-				}
-			} else {
-				if j.chunk.retainedBytes() > j.limit {
-					j.chunk = rollingKeySet{}
-				} else {
-					j.chunk.arena, j.chunk.spans = j.chunk.arena[:0], j.chunk.spans[:0]
-				}
-				j.unsorted = false
-			}
-			return nil
-		})
-	}
-	bucket := 0
+	// A feed often returns to the same block after visiting other TLDs.
+	// Keep independent positions, but never rely on monotonic input.
+	var positions [rollingIDs]diffPosition
 	scan := rollingScanner(body, 64<<10)
 	var buf [maxCode]byte
 	for n := 0; scan.Scan(); n++ {
@@ -463,49 +346,36 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 			return nil, fmt.Errorf("%w: expected a name of 1–%d bytes", errRolling, MaxKey)
 		}
 		key = appendCode(buf[:0], key)
-		if len(ends) > 1 {
-			id := int(key[0])
-			if id >= ends[bucket] || (bucket > 0 && id < ends[bucket-1]) {
-				bucket = sort.SearchInts(ends, id+1)
-			}
-		}
-		j := &jobs[bucket]
-		for {
-			unsorted := j.unsorted
-			if !unsorted && len(j.chunk.spans) != 0 {
-				s := j.chunk.spans[len(j.chunk.spans)-1]
-				cmp := bytes.Compare(j.chunk.arena[s.start:s.end], key)
-				if cmp == 0 {
-					break
-				}
-				unsorted = cmp > 0
-			}
-			if j.chunk.appendChunk(key, j.limit) {
-				j.unsorted = unsorted
-				break
-			}
-			if err = join(false); err != nil {
+		if !r.markOwner(key, bit, seen, &positions[key[0]]) {
+			i := sort.SearchInts(ends, int(key[0])+1)
+			if err := jobs[i].out.add(key); err != nil {
 				return nil, err
 			}
-			chunked = true
-		}
-		if j.chunk.retainedBytes() > j.limit {
-			if err = join(false); err != nil {
-				return nil, err
-			}
-			chunked = true
 		}
 	}
 	if err = scan.Err(); err != nil {
 		return nil, err
 	}
-	if err = join(true); err != nil {
-		return nil, err
-	}
-	err = parallel(nil, func(i int) error {
+	var wg sync.WaitGroup
+	finish := func(i int) {
 		j := &jobs[i]
-		return j.out.finish(ctx)
-	})
+		err := r.diffRemoves(ctx, j.parts, bit, seen, func(key []byte) error {
+			j.removes++
+			return j.out.add(key)
+		})
+		if err == nil {
+			err = j.out.finish(ctx)
+		}
+		if err != nil {
+			cancel(err)
+		}
+	}
+	for i := 1; i < len(jobs); i++ {
+		wg.Go(func() { finish(i) })
+	}
+	finish(0)
+	wg.Wait()
+	err = context.Cause(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -513,6 +383,11 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 		j := &jobs[i]
 		c.Adds += j.out.count - j.removes
 		c.Removes += j.removes
+	}
+	for _, bitmap := range seen {
+		for _, b := range bitmap {
+			c.Kept += bits.OnesCount8(b)
+		}
 	}
 	c.refresh = f
 	f.retained += c.retainedBytes()
@@ -560,149 +435,130 @@ func (r *Rolling) rollingDiffEnds() []int {
 	return append(ends, rollingIDs)
 }
 
-func (r *Rolling) diffSeen(parts []rollingLookup, charge *int64) []rollingSeen {
+// Only the serial input pass writes the bitmaps. The removal workers read
+// them after EOF, so even the bytes at range boundaries can be shared.
+func (r *Rolling) diffSeen(available *int64) []rollingSeen {
 	seen := make([]rollingSeen, len(r.segments)+1)
-	add := func(source int, run rollingRun) {
-		p := &seen[source]
-		if p.end == 0 {
-			p.start = run.index
-		}
-		p.end = run.index + int(run.part.count)
-	}
-	for _, p := range parts {
-		if p.base >= 0 {
-			add(0, r.base[p.base])
-		}
-		for _, o := range r.overlay[p.start:p.end] {
-			add(int(o.segment)+1, r.segments[o.segment].run(int(o.run)))
-		}
-	}
-	// Adjacent workers own distinct index windows, including their
-	// partial boundary bytes, so marking needs no atomic operations.
 	for i := range seen {
-		p := &seen[i]
-		n := p.end - p.start
+		n := r.baseCount
+		if i > 0 {
+			n = int(r.m.Segments[i-1].Count)
+		}
 		size := n/8 + (n%8+7)/8
-		p.bits = make([]byte, size)
-		*charge += int64(size)
+		seen[i] = make(rollingSeen, size)
+		*available -= int64(size)
 	}
 	return seen
 }
 
-// A whole body proves absence immediately. With chunks, seen tracks matches
-// and records already ruled out; only after EOF can unseen live keys be removed.
-func (r *Rolling) diffJoin(ctx context.Context, merge *rollingPartMerge, parts []rollingLookup, chunk *rollingKeySet, bit uint64, seen []rollingSeen, fullyScanned *rollingSeen, wholeBody bool, add, remove func([]byte) error) error {
-	addKey := add
-	var added int
-	add = func(key []byte) error {
-		added++
-		if added&1023 == 0 && ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return addKey(key)
+// Stop on the first exact match, including a tombstone. Only the newest
+// version of a key can be seen or removed for this owner.
+func (r *Rolling) markOwner(key []byte, bit uint64, seen []rollingSeen, pos *diffPosition) bool {
+	i := r.route[key[0]]
+	if i == 0 {
+		return false
 	}
-	it := rollingKeyReader{arena: chunk.arena, spans: chunk.spans}
-	id := rollingIDs
-	next := func() {
-		it.advance()
-		id = rollingIDs
-		if it.valid {
-			id = int(it.key[0])
+	p := r.parts[i-1]
+	if p.start != p.end {
+		mask, source, index := r.overlayMatch(p, key)
+		if source != 0 {
+			if mask&bit == 0 {
+				return false
+			}
+			seen[source].mark(index)
+			return true
 		}
 	}
-	next()
-	start := 0
-	if !wholeBody {
-		start = sort.Search(len(parts), func(i int) bool { return int(parts[i].id) >= id })
+	if p.base < 0 {
+		return false
 	}
-	for i, p := range parts[start:] {
-		i += start
-		if !wholeBody && id == rollingIDs {
-			break
+	run := &r.base[p.base]
+	rank := pos.find(&run.part, key)
+	if rank < 0 || run.part.mask(rank)&bit == 0 {
+		return false
+	}
+	seen[0].mark(run.index + rank)
+	return true
+}
+
+// Borrow the mapped restart keys bounding the last block. For short
+// matches also save the decoder position just after the matched code.
+type diffPosition struct {
+	lo, hi, block             []byte
+	rank, offset, prefix, pos int
+	last                      [24]byte
+	n                         int
+}
+
+func (s *diffPosition) find(p *namePage, code []byte) int {
+	if s.lo == nil || bytes.Compare(code, s.lo) < 0 || s.hi != nil && bytes.Compare(code, s.hi) >= 0 {
+		block := 0
+		if p.count > pageBlock {
+			block = p.search(code, 0)
+			if block < 0 {
+				return -1
+			}
 		}
+		s.rank = block * pageBlock
+		s.lo, s.block = pageFirst(p.block(block))
+		s.hi, s.n = nil, 0
+		if int(p.count)-s.rank > pageBlock {
+			s.hi, _ = pageFirst(p.block(block + 1))
+		}
+	}
+	first, prev, pos, start := s.lo, pageInitialPrefix, 0, 1
+	if s.n != 0 && bytes.Compare(code, s.last[:s.n]) > 0 {
+		first, prev, pos, start = s.last[:s.n], s.prefix, s.pos, s.offset+1
+	} else if cmp := bytes.Compare(first, code); cmp >= 0 {
+		if cmp == 0 {
+			return s.rank
+		}
+		return -1
+	}
+	limit := min(pageBlock, int(p.count)-s.rank)
+	i, prefix, after := findInBlock(s.block, first, code, prev, pos, start, limit)
+	if i < 0 {
+		return -1
+	}
+	if len(code) <= len(s.last) {
+		s.n = copy(s.last[:], code)
+		s.prefix, s.pos, s.offset = prefix, after, i
+	}
+	return s.rank + i
+}
+
+func (r *Rolling) diffRemoves(ctx context.Context, parts []rollingLookup, bit uint64, seen []rollingSeen, remove func([]byte) error) error {
+	var merge rollingPartMerge
+	for _, p := range parts {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		pid := int(p.id)
-		for id < pid {
-			if err := add(it.key); err != nil {
-				return err
-			}
-			next()
-		}
-		if !wholeBody && id != pid {
-			continue
-		}
-		// Once the partition is traversed, every shadowed index is marked.
-		// A later chunk can still mark additional matching owner records.
-		cover := !wholeBody && !fullyScanned.has(i)
-		merge.shadowed = nil
-		if cover {
-			merge.shadowed = seen
-		}
-		r.mergePart(merge, p)
-		v := merge.next()
-		for n := 0; v != nil && (wholeBody || id == pid || (cover && it.valid)); n, v = n+1, merge.next() {
-			if n&1023 == 0 && ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			cmp := 1
-			for id == pid {
-				cmp = bytes.Compare(it.key, v.code)
-				if cmp >= 0 {
+		if p.start == p.end {
+			run := &r.base[p.base]
+			s := seen[0]
+			end := run.index + int(run.part.count)
+			cur := &merge.base.pageCursor
+			cur.rewind(&run.part)
+			for n, at := 0, run.index; at < end; n, at = n+1, at+1 {
+				if n&1023 == 0 && ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				at = s.nextUnseen(ctx, at, end)
+				if at == end {
 					break
 				}
-				if err := add(it.key); err != nil {
-					return err
-				}
-				next()
-				cmp = 1
-			}
-			owned := v.run.part.mask(v.index)&bit != 0
-			if !wholeBody && (!owned || cmp == 0) {
-				seen[v.source].mark(v.run.index + v.index)
-			}
-			if cmp == 0 {
-				if !owned {
-					if err := add(it.key); err != nil {
+				if run.part.mask(at-run.index)&bit != 0 {
+					cur.advanceTo(at - run.index)
+					if err := remove(cur.code); err != nil {
 						return err
 					}
 				}
-				next()
-			} else if wholeBody && owned {
-				if err := remove(v.code); err != nil {
-					return err
-				}
 			}
+			continue
 		}
-		if cover && v == nil {
-			fullyScanned.mark(i)
-		}
-	}
-	for it.valid {
-		if err := add(it.key); err != nil {
-			return err
-		}
-		it.advance()
-	}
-	return nil
-}
-
-func (r *Rolling) diffRemoves(ctx context.Context, merge *rollingPartMerge, parts []rollingLookup, bit uint64, seen []rollingSeen, fullyScanned *rollingSeen, remove func([]byte) error) error {
-	merge.shadowed = nil
-	merge.unseenContext = ctx
-	for i, p := range parts {
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		// In a fully traversed partition, unseen records are already
-		// effective. Skip blocks without candidates instead of decoding
-		// every key and resolving its shadowed versions again.
-		merge.unseen = nil
-		if p.start == p.end || fullyScanned.has(i) {
-			merge.unseen = seen
-		}
-		r.mergePart(merge, p)
+		// With overlays the merge must still visit seen records: they can
+		// hide older versions that would otherwise look like removals.
+		r.mergePart(&merge, p)
 		for n, v := 0, merge.next(); v != nil; n, v = n+1, merge.next() {
 			if n&1023 == 0 && ctx.Err() != nil {
 				return context.Cause(ctx)
@@ -758,40 +614,6 @@ func (c *rollingKeySet) required(key []byte) int64 {
 	return int64(max(cap(c.arena), len(c.arena)+len(key))) + spanBytes*int64(max(cap(c.spans), len(c.spans)+1))
 }
 
-func (c *rollingKeySet) appendChunk(key []byte, limit int64) bool {
-	if len(c.arena)+len(key) <= cap(c.arena) && len(c.spans) < cap(c.spans) {
-		c.appendKey(key, limit)
-		return true
-	}
-	required := c.required(key)
-	if limit < 256<<10 {
-		// With a tiny limit even one record can be oversized.
-		if required > limit && len(c.spans) != 0 {
-			return false
-		}
-		c.appendKey(key, limit)
-		return true
-	}
-	if c.retainedBytes() == limit {
-		return false
-	}
-	if required > rollingDiffChunkSeed {
-		// Size both arrays once using the first few KiB of keys as a
-		// sample. Reuse them at their fixed capacity for all later
-		// chunks, rather than leaving a chain of large old arrays to GC.
-		n := int64(len(c.spans)) + 1
-		size := int64(len(c.arena) + len(key))
-		records := min(limit*n/(size+spanBytes*n), (limit-maxCode)/spanBytes)
-		arena := make([]byte, len(c.arena), limit-spanBytes*records)
-		copy(arena, c.arena)
-		spans := make([]span, len(c.spans), records)
-		copy(spans, c.spans)
-		c.arena, c.spans = arena, spans
-	}
-	c.appendKey(key, min(limit, rollingDiffChunkSeed))
-	return true
-}
-
 func (c *rollingKeySet) appendKey(key []byte, limit int64) {
 	if len(c.arena)+len(key) > cap(c.arena) || len(c.spans) == cap(c.spans) {
 		c.grow(key, limit)
@@ -827,63 +649,8 @@ func (c *rollingKeySet) grow(key []byte, limit int64) {
 }
 
 func (c *rollingKeySet) sort() {
-	c.sortSpans(c.spans)
-	c.dedup()
-}
-
-func (c *rollingKeySet) sortSpans(spans []span) {
-	slices.SortFunc(spans, func(a, b span) int { return bytes.Compare(c.arena[a.start:a.end], c.arena[b.start:b.end]) })
-}
-
-func (c *rollingKeySet) dedup() {
+	slices.SortFunc(c.spans, func(a, b span) int { return bytes.Compare(c.arena[a.start:a.end], c.arena[b.start:b.end]) })
 	c.spans = slices.CompactFunc(c.spans, func(a, b span) bool { return bytes.Equal(c.arena[a.start:a.end], c.arena[b.start:b.end]) })
-}
-
-func (c *rollingKeySet) sortChunk() {
-	c.sortPrefix(c.spans, 0)
-	c.dedup()
-}
-
-// Group large chunks by their first two code bytes before comparison sorting.
-// Short keys share the zero bucket with NUL bytes and are ordered by the
-// full comparison within that bucket.
-func (c *rollingKeySet) sortPrefix(spans []span, depth uint32) {
-	if len(spans) < 4096 || depth == 2 {
-		c.sortSpans(spans)
-		return
-	}
-	prefix := func(s span) byte {
-		if s.end-s.start <= depth {
-			return 0
-		}
-		return c.arena[s.start+depth]
-	}
-	var next, end [256]int
-	for _, s := range spans {
-		end[prefix(s)]++
-	}
-	pos := 0
-	for i, n := range end {
-		next[i] = pos
-		pos += n
-		end[i] = pos
-	}
-	pos = 0
-	for i, stop := range end {
-		for next[i] < stop {
-			at := next[i]
-			id := prefix(spans[at])
-			if int(id) == i {
-				next[i]++
-				continue
-			}
-			to := next[id]
-			spans[at], spans[to] = spans[to], spans[at]
-			next[id]++
-		}
-		c.sortPrefix(spans[pos:stop], depth+1)
-		pos = stop
-	}
 }
 
 func (z *rollingCollector) name(pass, run int) string {

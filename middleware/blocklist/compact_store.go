@@ -1043,7 +1043,6 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		}
 	}
 	var feedErrors []error
-	ownerCount := c.rollingOwnerCount()
 	for _, uri := range uris {
 		id := compactSourceID(uri)
 		if _, seen := metadata[id]; seen {
@@ -1069,11 +1068,8 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 				if change == nil || change.Removes <= change.Adds {
 					return nil
 				}
-				before, err := ownerCount(id)
-				if err != nil {
-					return err
-				}
-				after := before - change.Removes + change.Adds
+				before := change.Kept + change.Removes
+				after := change.Kept + change.Adds
 				if after >= before-after {
 					return nil
 				}

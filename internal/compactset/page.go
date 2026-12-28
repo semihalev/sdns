@@ -319,11 +319,20 @@ func (p *namePage) find(code []byte) int {
 		}
 		return -1
 	}
+	limit := min(pageBlock, int(p.count)-rank)
+	i, _, _ := findInBlock(b, first, code, pageInitialPrefix, 0, 1, limit)
+	if i < 0 {
+		return -1
+	}
+	return rank + i
+}
+
+// Search after first, returning the block-relative index and the decoder
+// state just past the match, so a later query can resume there.
+func findInBlock(b, first, code []byte, prev, pos, start, limit int) (int, int, int) {
 	end := len(code)*8 - bits.TrailingZeros8(code[len(code)-1])
 	diff := pageCommon(first, code)
-	prev, pos := pageInitialPrefix, 0
-	limit := min(pageBlock, int(p.count)-rank)
-	for i := 1; i < limit; i++ {
+	for i := start; i < limit; i++ {
 		prefix, tail, next := pageHeader(b, pos, prev)
 		prev, pos = prefix, next+max(0, tail-1)
 		// The previous code is below the query. A shorter common
@@ -335,14 +344,14 @@ func (p *namePage) find(code []byte) int {
 			var cmp int
 			diff, cmp = pageCompare(b, next, tail, code, prefix+1, end)
 			if cmp == 0 {
-				return rank + i
+				return i, prev, pos
 			}
 			if cmp > 0 {
 				break
 			}
 		}
 	}
-	return -1
+	return -1, 0, 0
 }
 
 func pagePut(b []byte, pos int, v uint32, n int) {
@@ -418,10 +427,6 @@ func (c *pageCursor) advance() {
 }
 
 func (c *pageCursor) advanceTo(rank int) {
-	if rank == int(c.page.count) {
-		c.index = rank
-		return
-	}
 	c.index = max(c.index, rank/pageBlock*pageBlock-1)
 	for c.index < rank {
 		c.advance()

@@ -935,17 +935,8 @@ func (r *Rolling) lookup(key []byte, wildcard bool) uint64 {
 	}
 	p := r.parts[i-1]
 	if p.start != p.end {
-		h := xxhash.Sum64(key)
-		blockHash, bits := uint32(h>>32), rollingFilterBits(h)
-		for _, o := range r.overlay[p.start:p.end] {
-			s := &r.segments[o.segment]
-			if !s.mayContain(blockHash, bits) {
-				continue
-			}
-			run := s.run(int(o.run))
-			if index := run.part.find(key); index >= 0 {
-				return run.part.mask(index)
-			}
+		if mask, source, _ := r.overlayMatch(p, key); source != 0 {
+			return mask
 		}
 	}
 	if p.base >= 0 {
@@ -958,6 +949,24 @@ func (r *Rolling) lookup(key []byte, wildcard bool) uint64 {
 		}
 	}
 	return 0
+}
+
+// The newest exact match wins, even when it is a tombstone. Source zero
+// means no overlay matched; positive sources index the diff bitmaps.
+func (r *Rolling) overlayMatch(p rollingLookup, key []byte) (mask uint64, source, index int) {
+	h := xxhash.Sum64(key)
+	blockHash, bits := uint32(h>>32), rollingFilterBits(h)
+	for _, o := range r.overlay[p.start:p.end] {
+		s := &r.segments[o.segment]
+		if !s.mayContain(blockHash, bits) {
+			continue
+		}
+		run := s.run(int(o.run))
+		if rank := run.part.find(key); rank >= 0 {
+			return run.part.mask(rank), int(o.segment) + 1, run.index + rank
+		}
+	}
+	return 0, 0, 0
 }
 
 // Files marks basenames needed by this snapshot. Physical deletion belongs to
