@@ -234,7 +234,8 @@ func TestRollingKeptRunsLeaveWorkspace(t *testing.T) {
 	defer rollingTestClose(t, base)
 	var body strings.Builder
 	for i := range 200 {
-		fmt.Fprintf(&body, "%0120d.example.\n", i)
+		// Vary the whole code so even prefix-compressed runs exceed workspace.
+		fmt.Fprintf(&body, "%s.example.\n", strings.Repeat(fmt.Sprintf("%012d", i), 10))
 	}
 	opt.FirstSegment = &RollingFirstSegment{Base: base, Owners: 1, MaxKeys: 200}
 	var sizes, cursors [2]int

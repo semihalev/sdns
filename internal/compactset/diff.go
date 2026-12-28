@@ -1,7 +1,6 @@
 package compactset
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -582,7 +581,7 @@ type rollingCollector struct {
 	runs       int
 	count      int // records in the current run, or in the finished change set
 	file       *os.File
-	writer     *bufio.Writer
+	writer     *runWriter
 	last       []byte
 	maxRecord  int
 	admitWrite func(uint64, uint64) error
@@ -688,7 +687,7 @@ func (z *rollingCollector) flush() (err error) {
 			return err
 		}
 		if z.writer == nil {
-			z.writer = bufio.NewWriterSize(io.Discard, 4<<10)
+			z.writer = newRunWriter(4 << 10)
 		}
 		z.writer.Reset(admitRunWrites(z.file, z.admitWrite))
 		z.runs++
@@ -699,11 +698,10 @@ func (z *rollingCollector) flush() (err error) {
 		spans = spans[1:]
 	}
 	z.count += len(spans)
-	var header [4]byte
 	for _, s := range spans {
 		key := c.arena[s.start:s.end]
 		z.maxRecord = max(z.maxRecord, len(key))
-		if err = writeRecord(z.writer, key, &header); err != nil {
+		if err = z.writer.write(key); err != nil {
 			return err
 		}
 	}

@@ -951,7 +951,7 @@ const spanBytes = int64(unsafe.Sizeof(span{}))
 type rollingInstallSorter struct {
 	arena  []byte
 	spans  []span
-	writer *bufio.Writer
+	writer *runWriter
 }
 
 func (s *rollingInstallSorter) release() {
@@ -969,6 +969,58 @@ type rollingRunStore struct {
 	admitWrite func(oldSize, newSize uint64) error
 }
 
+// Sorted runs share whole bytes with the previous code. A zero header
+// escapes to two full lengths; unique, increasing keys always have a tail.
+func runPrefix(prev, code []byte) int {
+	n := min(len(prev), len(code))
+	return pageCommon(prev, code[:n]) / 8
+}
+
+func runSize(prefix, tail int) int {
+	if prefix < 16 && tail < 16 {
+		return 1 + tail
+	}
+	return 5 + tail
+}
+
+func appendRun(dst, code []byte, prefix int) []byte {
+	tail := len(code) - prefix
+	if prefix < 16 && tail < 16 {
+		dst = append(dst, byte(prefix<<4|tail)) //nolint:gosec // G115: two four-bit lengths.
+	} else {
+		dst = append(dst, 0)
+		dst = le.AppendUint16(dst, uint16(prefix)) //nolint:gosec // G115: bounded by maxCode.
+		dst = le.AppendUint16(dst, uint16(tail))   //nolint:gosec // G115: bounded by maxCode.
+	}
+	return append(dst, code[prefix:]...)
+}
+
+type runWriter struct {
+	*bufio.Writer
+	prev []byte
+}
+
+func newRunWriter(size int) *runWriter {
+	return &runWriter{Writer: bufio.NewWriterSize(io.Discard, size)}
+}
+
+func (w *runWriter) Reset(out io.Writer) {
+	w.Writer.Reset(out)
+	w.prev = w.prev[:0]
+}
+
+func (w *runWriter) write(code []byte) error {
+	prefix := runPrefix(w.prev, code)
+	if w.Available() < runSize(prefix, len(code)-prefix) {
+		if err := w.Flush(); err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(appendRun(w.AvailableBuffer(), code, prefix))
+	w.prev = append(w.prev[:0], code...)
+	return err
+}
+
 func (s *rollingRunStore) keep(path string, arena []byte, spans []span, size uint64) bool {
 	if s.admitRun == nil || !s.admitRun(s.held, size) {
 		return false
@@ -977,9 +1029,11 @@ func (s *rollingRunStore) keep(path string, arena []byte, spans []span, size uin
 		s.data = make(map[string][]byte)
 	}
 	buf := make([]byte, 0, size)
+	var prev []byte
 	for _, p := range spans {
-		buf = le.AppendUint32(buf, p.end-p.start)
-		buf = append(buf, arena[p.start:p.end]...)
+		code := arena[p.start:p.end]
+		buf = appendRun(buf, code, runPrefix(prev, code))
+		prev = code
 	}
 	s.data[path] = buf
 	s.held += size
@@ -1005,7 +1059,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		memory -= int64(bufferSize - 4096)
 		s.arena = make([]byte, 0, int(memory/2))
 		s.spans = make([]span, 0, int(memory/2/spanBytes))
-		s.writer = bufio.NewWriterSize(io.Discard, bufferSize)
+		s.writer = newRunWriter(bufferSize)
 	}
 	workers := rollingWorkers()
 	w, arena, spans := s.writer, s.arena, s.spans
@@ -1025,7 +1079,8 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 				continue
 			}
 			unique = append(unique, p)
-			size += 4 + uint64(len(b))
+			prefix := runPrefix(prev, b)
+			size += uint64(runSize(prefix, len(b)-prefix)) //nolint:gosec // G115: at most maxCode+5.
 			prev = b
 		}
 		path := name(runs)
@@ -1039,13 +1094,12 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 			return e
 		}
 		w.Reset(admitRunWrites(f, store.admitWrite))
-		var header [4]byte
 		for i, p := range unique {
 			if i&1023 == 0 && ctx.Err() != nil {
 				e = context.Cause(ctx)
 				break
 			}
-			if e = writeRecord(w, arena[p.start:p.end], &header); e != nil {
+			if e = w.write(arena[p.start:p.end]); e != nil {
 				break
 			}
 		}
@@ -1100,7 +1154,7 @@ func sortRunSpans(arena []byte, spans []span, workers int) {
 		return bytes.Compare(arena[a.start:a.end], arena[b.start:b.end])
 	}
 	if workers < 2 || len(spans) < 4096 {
-		slices.SortFunc(spans, compare)
+		sortRunPrefix(arena, spans, 0)
 		return
 	}
 	// Split the existing arena's index in place. Exclude equal keys so a
@@ -1131,26 +1185,61 @@ func sortRunSpans(arena []byte, spans []span, workers int) {
 	}
 	left, right := spans[:lo], spans[hi:]
 	if len(left) < 2048 || len(right) < 2048 {
-		slices.SortFunc(left, compare)
-		slices.SortFunc(right, compare)
+		sortRunPrefix(arena, left, 0)
+		sortRunPrefix(arena, right, 0)
 		return
 	}
 	done := make(chan struct{})
 	go func() {
-		slices.SortFunc(left, compare)
+		sortRunPrefix(arena, left, 0)
 		close(done)
 	}()
-	slices.SortFunc(right, compare)
+	sortRunPrefix(arena, right, 0)
 	<-done
 }
 
-func writeRecord(w io.Writer, b []byte, h *[4]byte) error {
-	le.PutUint32(h[:], uint32(len(b))) //nolint:gosec // G115: input and scratch readers bound keys to MaxKey.
-	if _, e := w.Write(h[:]); e != nil {
-		return e
+// Group large runs by their first two code bytes before comparison sorting.
+// Short keys share the zero bucket with NUL bytes and are ordered by the
+// full comparison within that bucket.
+func sortRunPrefix(arena []byte, spans []span, depth uint32) {
+	if len(spans) < 4096 || depth == 2 {
+		slices.SortFunc(spans, func(a, b span) int {
+			return bytes.Compare(arena[a.start:a.end], arena[b.start:b.end])
+		})
+		return
 	}
-	_, e := w.Write(b)
-	return e
+	prefix := func(s span) byte {
+		if s.end-s.start <= depth {
+			return 0
+		}
+		return arena[s.start+depth]
+	}
+	var next, end [256]int
+	for _, s := range spans {
+		end[prefix(s)]++
+	}
+	pos := 0
+	for i, n := range end {
+		next[i] = pos
+		pos += n
+		end[i] = pos
+	}
+	pos = 0
+	for i, stop := range end {
+		for next[i] < stop {
+			at := next[i]
+			id := prefix(spans[at])
+			if int(id) == i {
+				next[i]++
+				continue
+			}
+			to := next[id]
+			spans[at], spans[to] = spans[to], spans[at]
+			next[id]++
+		}
+		sortRunPrefix(arena, spans[pos:stop], depth+1)
+		pos = stop
+	}
 }
 
 // Reduce runs in numbered passes without retaining a list of all spill paths.
@@ -1188,15 +1277,15 @@ func (s *rollingRunStore) mergeRuns(ctx context.Context, paths []string, out str
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
-	w := bufio.NewWriterSize(admitRunWrites(f, s.admitWrite), bufSize)
-	var header [4]byte
+	w := newRunWriter(bufSize)
+	w.Reset(admitRunWrites(f, s.admitWrite))
 	var readers [fanIn]*rollingKeyReader
 	if err := rollingReadMerged(ctx, readers[:len(paths)], func(i int) (*rollingKeyReader, uint64, error) {
 		it, err := s.open(paths[i], bufSize)
 		return it, 0, err
 	}, func(key []byte, _ uint64) error {
 		count++
-		return writeRecord(w, key, &header)
+		return w.write(key)
 	}); err != nil {
 		return 0, err
 	}
@@ -1277,7 +1366,6 @@ func (w *admittedRunWriter) Write(p []byte) (int, error) {
 // multi-owner merges. Readers reuse key and length storage across records.
 type rollingKeyReader struct {
 	key    []byte
-	packed []byte
 	valid  bool
 	err    error
 	file   *os.File
@@ -1292,7 +1380,7 @@ type rollingKeyReader struct {
 func (s *rollingRunStore) open(path string, size int) (*rollingKeyReader, error) {
 	it := &rollingKeyReader{}
 	if data, ok := s.data[path]; ok {
-		it.packed = data
+		it.input = bufio.NewReader(bytes.NewReader(data))
 	} else if err := it.openRun(path, size); err != nil {
 		return nil, err
 	}
@@ -1334,18 +1422,15 @@ func (it *rollingKeyReader) advance() {
 			if it.err = it.openRun(p.path, 4<<10); it.err != nil {
 				return
 			}
+		} else {
+			it.input = nil
 		}
 		it.advanceKey()
 	}
 }
 
 func (it *rollingKeyReader) advanceKey() {
-	if len(it.packed) != 0 {
-		end := 4 + le.Uint32(it.packed)
-		it.key, it.packed, it.valid = it.packed[4:end], it.packed[end:], true
-		return
-	}
-	if it.file == nil {
+	if it.input == nil {
 		if len(it.spans) == 0 {
 			return
 		}
@@ -1354,24 +1439,25 @@ func (it *rollingKeyReader) advanceKey() {
 		it.key, it.valid = it.arena[s.start:s.end], true
 		return
 	}
-	if _, err := io.ReadFull(it.input, it.header[:]); err != nil {
+	h, err := it.input.ReadByte()
+	if err != nil {
 		if err != io.EOF {
 			it.err = err
 		}
 		return
 	}
-	n := le.Uint32(it.header[:])
-	if n == 0 || n > maxCode {
+	prefix, tail := int(h>>4), int(h&15)
+	if h == 0 {
+		if _, it.err = io.ReadFull(it.input, it.header[:]); it.err != nil {
+			return
+		}
+		prefix, tail = int(le.Uint16(it.header[:])), int(le.Uint16(it.header[2:]))
+	}
+	if prefix > len(it.key) || tail == 0 || prefix+tail > maxCode {
 		it.err = errRolling
 		return
 	}
-	if int(n) > cap(it.key) {
-		it.key = make([]byte, max(int(n), min(maxCode, max(256, 2*cap(it.key)))))
-	}
-	it.key = it.key[:n]
-	_, it.err = io.ReadFull(it.input, it.key)
-	if it.err == io.EOF {
-		it.err = io.ErrUnexpectedEOF
-	}
+	it.key = slices.Grow(it.key[:prefix], tail)[:prefix+tail]
+	_, it.err = io.ReadFull(it.input, it.key[prefix:])
 	it.valid = it.err == nil
 }
