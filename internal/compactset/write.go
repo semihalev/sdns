@@ -1119,6 +1119,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		return nil
 	}
 	var buf [maxCode]byte
+	encoder := feedEncoder{m: nameModel()}
 	for n, more := 0, true; more; n, more = n+1, scan.Scan() {
 		if n&1023 == 0 && ctx.Err() != nil {
 			return 0, context.Cause(ctx)
@@ -1127,7 +1128,7 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		if len(b) == 0 || len(b) > MaxKey {
 			return runs, fmt.Errorf("%w: expected a name of 1–%d bytes", errRolling, MaxKey)
 		}
-		b = appendCode(buf[:0], b)
+		b = encoder.encode(buf[:0], b)
 		if len(arena)+len(b) > cap(arena) || len(spans) == cap(spans) {
 			if err := flush(); err != nil {
 				return runs, err

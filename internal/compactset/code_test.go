@@ -122,6 +122,8 @@ func TestInvalidNameCodes(t *testing.T) {
 }
 
 func FuzzNameCode(f *testing.F) {
+	f.Add([]byte("tracker.abc.com."))
+	f.Add([]byte("abc\xffxy.\x00\xff."))
 	for _, name := range awkwardNames {
 		f.Add([]byte(name))
 		f.Add(appendCode(nil, []byte(name)))
@@ -129,6 +131,12 @@ func FuzzNameCode(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		if len(b) > 0 && len(b) <= MaxKey && !bytes.Contains(b, []byte("\n")) {
 			code := appendCode([]byte{9}, b)
+			encoder := feedEncoder{m: nameModel()}
+			for range 2 { // cold, then a possible hit with the same pending bits
+				if got := encoder.encode([]byte{9}, b); !bytes.Equal(got, code) {
+					t.Fatalf("feed encoded %q as %x, want %x", b, got, code)
+				}
+			}
 			out, ok := appendName([]byte{7}, code[1:])
 			if !ok || code[0] != 9 || out[0] != 7 || !bytes.Equal(out[1:], b) {
 				t.Fatalf("%q encoded as %x, decoded as %q", b, code, out)

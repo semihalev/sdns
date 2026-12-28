@@ -336,6 +336,7 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 	var positions [rollingIDs]diffPosition
 	scan := rollingScanner(body, 64<<10)
 	var buf [maxCode]byte
+	encoder := feedEncoder{m: nameModel()}
 	for n := 0; scan.Scan(); n++ {
 		if n&1023 == 0 && ctx.Err() != nil {
 			return nil, context.Cause(ctx)
@@ -344,7 +345,7 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 		if len(key) == 0 || len(key) > MaxKey {
 			return nil, fmt.Errorf("%w: expected a name of 1–%d bytes", errRolling, MaxKey)
 		}
-		key = appendCode(buf[:0], key)
+		key = encoder.encode(buf[:0], key)
 		if !r.markOwner(key, bit, seen, &positions[key[0]]) {
 			i := sort.SearchInts(ends, int(key[0])+1)
 			if err := jobs[i].out.add(key); err != nil {
