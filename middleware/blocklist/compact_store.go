@@ -957,7 +957,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		}
 	}
 	if errors.Is(err, errCompactFeedWorking) {
-		return workspace, errors.Join(err, admissionErr)
+		return uint64(ledger.limit), errors.Join(err, admissionErr) //nolint:gosec // positive workspace
 	}
 	if err != nil {
 		return 0, err
@@ -1037,7 +1037,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			})
 		}, nil); err != nil {
 			if errors.Is(err, errCompactFeedWorking) {
-				return workspace, err
+				return uint64(ledger.limit), err //nolint:gosec // positive workspace
 			}
 			return 0, err
 		}

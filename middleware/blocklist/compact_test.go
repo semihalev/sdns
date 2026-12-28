@@ -1116,7 +1116,7 @@ func TestRollingRefreshAdmission(t *testing.T) {
 					return compactAdmissionDisk{available: compactDeviceReserve + compactManifestAllowance, capacity: 128 << 20, block: 4096}, nil
 				}
 			case "RAM":
-				c.admissionObserver.memory = func() (uint64, error) { return compactDeviceReserve - 1, nil }
+				c.admissionObserver.memory = func() (uint64, error) { return rollingInstallWorkspace - 1, nil }
 			case "rebuild":
 				if !b.Set("manual.test") || !b.Remove("masked.test") {
 					t.Fatal("cannot create API overrides")
@@ -1127,7 +1127,7 @@ func TestRollingRefreshAdmission(t *testing.T) {
 				ample := c.admissionObserver.memory
 				c.admissionObserver.memory = func() (uint64, error) {
 					c.admissionObserver.memory = ample // refuse delta admission only
-					return compactDeviceReserve - 1, nil
+					return rollingRefreshWorkspace - 1, nil
 				}
 			}
 			before := c.manifest.Rolling
@@ -2882,6 +2882,13 @@ func TestCompactLocalOpenedDirectoryCannotAliasStore(t *testing.T) {
 		t.Fatalf("refresh with state directory alias: %v", err)
 	}
 	rollingExpect(t, b, true, "kept.test")
+}
+
+func TestCompactLocalScanBudget(t *testing.T) {
+	ledger := rollingLedger(rollingRefreshStoreWorkspace)
+	if err := ledger.reserve(43000 * compactFeedKeyCost("entries.txt")); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCompactLocalSkipsOversizeName(t *testing.T) {

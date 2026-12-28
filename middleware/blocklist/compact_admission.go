@@ -107,14 +107,15 @@ func compactBlockRound(n, block uint64) uint64 {
 }
 
 const (
-	// A 1.07M-name install and rebuild peaked 31 MiB above startup in a
-	// 64 MiB cgroup. Allow 36 MiB there (over 15% spare): 28 MiB for the
-	// sorter, merge buffers and transient copies, plus the output below.
-	rollingInstallWorkspace = 28 << 20
-	// 16 MiB diff budget plus 8 MiB for streams, growth and a second
-	// view during API folds. Larger budgets share surplus memory only.
-	rollingRefreshWorkspace      = 24 << 20
-	rollingRefreshStoreWorkspace = 16 << 20
+	// 8 MiB sorter plus 8 MiB for streams, merge buffers and growth.
+	// With output pages, 1.07M names get 24 MiB against 15 MiB measured.
+	rollingInstallWorkspace = 16 << 20
+	// Only retain sorted runs or enlarge the workspace from surplus RAM.
+	rollingSurplusReserve = 32 << 20
+	// A 220k-change diff fits in 10 MiB. Allow as much again for
+	// streams, transient copies and a second view during API folds.
+	rollingRefreshStoreWorkspace = 10 << 20
+	rollingRefreshWorkspace      = 2 * rollingRefreshStoreWorkspace
 	rollingRefreshChurnLimit     = 480_000
 )
 
@@ -141,12 +142,10 @@ func rollingColdReserve(names, retained uint64) uint64 {
 }
 
 func rollingRefreshMemory(names, changes uint64) uint64 {
-	// Reserve four bytes per name for bitmaps and resident slices, and
-	// 48 per change for two copies of a typical coded key and span, the
-	// segment, filter and growth. At 1.07M names and 176k changes this
-	// allows 36 MiB against 23 MiB measured above startup (4 MiB for
-	// folding 4096 edits). Larger diffs spill within the store budget.
-	return compactSizeAdd(rollingRefreshWorkspace, compactSizeAdd(compactSizeMul(names, 4), compactSizeMul(changes, 48)))
+	// Four bytes per name cover bitmaps and resident slices. The diff
+	// already budgets keys and spans; allow 16 bytes per change for the
+	// segment, filter and growth (31 MiB total for 470k changes at 1.07M).
+	return compactSizeAdd(rollingRefreshWorkspace, compactSizeAdd(compactSizeMul(names, 4), compactSizeMul(changes, 16)))
 }
 
 func (c *compactManager) checkRollingMemory(stage string, available, working, reserve uint64) error {
@@ -167,7 +166,7 @@ func (c *compactManager) checkRollingReplacement(stage string, available, workin
 	if !compactRollingLinuxAdmission {
 		return nil
 	}
-	return c.checkRollingMemory(stage, available, working, max(compactDeviceReserve, rollingColdReserve(names, retained)))
+	return c.checkRollingMemory(stage, available, working, rollingColdReserve(names, retained))
 }
 
 // Keep the sorter and its buffers outside the automatic run budget.
@@ -185,7 +184,7 @@ func (b *BlockList) keepRollingRun(workspace, held, size uint64) bool {
 		return true
 	}
 	free, err := b.compact.availableCompactMemory()
-	return err == nil && free >= compactDeviceReserve+2*size
+	return err == nil && free >= rollingSurplusReserve+2*size
 }
 
 func rollingInstallMemory(names uint64) uint64 {
@@ -235,10 +234,12 @@ func (c *compactManager) admitRolling(mode rollingAdmissionMode, stage string) (
 	if err != nil {
 		return 0, compactFeedWorkingLimit, c.rollingRAMError(stage, err)
 	}
-	headroom := int64(min(available, math.MaxInt64)) - compactDeviceReserve
+	headroom := int64(min(available, math.MaxInt64)) - rollingSurplusReserve
 	workspace = uint64(max(rollingRefreshStoreWorkspace, min(headroom/2, 1<<30)))
 	switch mode {
 	case admitInstall:
+		// A smaller diff budget must not push sorted runs onto flash.
+		workspace = max(workspace, rollingInstallWorkspace)
 		return available, workspace, c.checkRollingReplacement(stage, available, rollingInstallWorkspace, 0, 0)
 	case admitRestart:
 		return available, workspace, c.checkRollingMemory(stage, available, rollingOpenMemory(c.manifest.Rolling), 0)
@@ -269,5 +270,7 @@ func (c *compactManager) rollingWriteAdmission(stage string) (func(uint64, uint6
 }
 
 func rollingLedger(workspace uint64) *compactFeedLedger {
+	// Local directory scans need the same budget on refresh as on install.
+	workspace = max(workspace, rollingInstallWorkspace)
 	return &compactFeedLedger{used: compactStreamMemory + compactManifestAllowance, limit: int(workspace)} //nolint:gosec // the sampled limit is capped at 1 GiB
 }

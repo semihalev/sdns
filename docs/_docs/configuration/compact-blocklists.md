@@ -122,6 +122,11 @@ The checks estimate memory to prepare the update and reopen it later. They do
 not cap the process or account for future changes in available RAM. Mapped
 pages still use RAM when resident.
 
+For example, with 1.07 million names and 34,000 changes, allow about 25 MiB
+of available RAM for a refresh. A first load of that size also needs about
+25 MiB. More names, larger changes or older changes still on disk raise
+these estimates. The free disk space requirement is separate.
+
 While no feed has stored names, sdns requests each feed at most once per pass.
 Normally, sdns stores up to 480,000 distinct names across all feeds as one
 update. Larger lists or local changes too large for an update cause sdns to

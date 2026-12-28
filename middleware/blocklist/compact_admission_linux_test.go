@@ -171,13 +171,17 @@ func TestCompactFirstLoadRefusedForMemory(t *testing.T) {
 		requests.Add(1)
 		_, _ = io.WriteString(w, "feed.test\n")
 	}, "/")
-	b.compact.admissionObserver.memory = func() (uint64, error) { return compactDeviceReserve - 1, nil }
+	b.compact.admissionObserver.memory = func() (uint64, error) { return rollingInstallWorkspace - 1, nil }
 	if err := b.refreshCompact(true); !errors.Is(err, errRollingRAM) || requests.Load() != 0 {
 		t.Fatalf("got %v and %d requests, want memory refusal before download", err, requests.Load())
 	}
-	// Call the build directly to exercise the reserve check after download.
+	// One name fits, but the local name plus the feed name do not.
 	c := b.compact
-	available, workspace := uint64(compactDeviceReserve-1), uint64(rollingRefreshStoreWorkspace)
+	c.admissionObserver.memory = func() (uint64, error) { return rollingInstallMemory(1), nil }
+	available, workspace, err := c.admitRolling(admitInstall, "first load")
+	if err != nil {
+		t.Fatal(err)
+	}
 	before, err := os.ReadDir(c.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -193,18 +197,36 @@ func TestCompactFirstLoadRefusedForMemory(t *testing.T) {
 }
 
 func TestCompactFirstLoadOverlappingFeeds(t *testing.T) {
-	// Charging eight bytes per row across both feeds would exceed the reserve.
-	const rows = (compactDeviceReserve-rollingInstallWorkspace)/(2*8) + 1
-	body := strings.Repeat("overlap.test\n", rows)
 	b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, body)
+		_, _ = io.WriteString(w, strings.Repeat("overlap.test\n", 10))
 	}, "/one", "/two")
 	// Only local.test and overlap.test go into the store.
-	b.compact.admissionObserver.memory = func() (uint64, error) { return compactDeviceReserve, nil }
+	b.compact.admissionObserver.memory = func() (uint64, error) { return rollingInstallWorkspace + 2*8, nil }
 	if err := b.refreshCompact(true); err != nil {
 		t.Fatal(err)
 	}
 	rollingExpect(t, b, true, "local.test", "overlap.test")
+}
+
+func TestCompactSmallFeedWith25MiB(t *testing.T) {
+	var requests atomic.Int32
+	b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			_, _ = io.WriteString(w, "first.test\n")
+		} else {
+			_, _ = io.WriteString(w, "changed.test\n")
+		}
+	}, "/")
+	b.compact.admissionObserver.memory = func() (uint64, error) { return 25 << 20, nil }
+	if err := b.refreshCompact(true); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, b, true, "first.test")
+	if err := b.refreshCompact(true); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, b, true, "changed.test")
+	rollingExpect(t, b, false, "first.test")
 }
 
 func TestCompactBuildMemorySamples(t *testing.T) {
@@ -213,7 +235,7 @@ func TestCompactBuildMemorySamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	const size = 2 << 20
-	free := uint64(compactDeviceReserve + 2*size)
+	free := uint64(rollingSurplusReserve + 2*size)
 	var err error
 	b.compact.admissionObserver.memory = func() (uint64, error) { return free, err }
 	keep := func() bool { return b.keepRollingRun(64<<20, size, size) }
