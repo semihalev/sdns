@@ -55,12 +55,14 @@ func (h *hostCounter) increment(host string) int64 {
 	return 1
 }
 
+const blocklistHTTPTimeout = 30 * time.Second
+
 var (
 	timesSeen = newHostCounter()
 
 	// httpClient is a shared HTTP client with reasonable timeout.
 	httpClient = &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: blocklistHTTPTimeout,
 	}
 )
 

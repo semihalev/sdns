@@ -95,7 +95,13 @@ HTTP validators; other feeds and local files can still update.
 If a feed loses more than half of its rules, sdns keeps the previous list unless
 the next pass returns the same reduced rules. A different reduced list starts
 confirmation over, as does restarting sdns. With periodic refresh disabled,
-sdns checks again after one minute while a confirmation is pending.
+sdns checks again after one minute while a confirmation is pending, then waits
+twice as long each time, up to an hour.
+
+Feeds are downloaded over HTTP/1.1. A slow download may continue while at least
+128 KiB of uncompressed list arrive per second; sdns waits at most 30 seconds
+for more data. It refuses a response without a `Content-Length`, chunked
+encoding or gzip, because a broken connection would look like a complete list.
 
 The [blocking rules]({{ '/docs/configuration/access-control/' | relative_url }}#blocking-names)
 still apply. Configured rules and manual API edits are separate from the feed

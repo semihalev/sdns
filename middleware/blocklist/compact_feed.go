@@ -3,6 +3,7 @@ package blocklist
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -36,6 +37,7 @@ func (b *BlockList) runCompactRefresh() {
 	interval := b.cfg.BlocklistRefreshInterval.Duration
 	const lastStartupRetry = 32 * time.Second
 	retry := time.Second
+	var confirmation time.Duration
 	for {
 		var err error
 		var pending, feedSucceeded bool
@@ -43,6 +45,7 @@ func (b *BlockList) runCompactRefresh() {
 		case <-timer.C:
 			c.mu.Lock()
 			err = b.refreshRolling(true)
+			compactHTTPClient.CloseIdleConnections()
 			pending = len(c.pendingFeedShrinks) != 0
 			feedSucceeded = c.feedSucceeded
 			c.finishCompactBuilder()
@@ -58,11 +61,14 @@ func (b *BlockList) runCompactRefresh() {
 		}
 		// Wait after each pass rather than queueing overlapping refreshes.
 		wait := interval
+		// The configured interval already spaces out confirmations, and
+		// waiting longer would also delay the other feeds.
+		confirmation = compactConfirmationDelay(confirmation, pending && interval == 0)
 		switch {
 		case pending:
 			// A reduced feed needs a later pass to confirm it, and not one
 			// so soon that it reads the same half-written file.
-			wait = max(wait, time.Minute)
+			wait = max(wait, time.Minute, confirmation)
 		case err == nil || feedSucceeded:
 			retry = 0
 		case retry > 0 && retry <= lastStartupRetry:
@@ -79,6 +85,13 @@ func (b *BlockList) runCompactRefresh() {
 		}
 		timer.Reset(wait)
 	}
+}
+
+func compactConfirmationDelay(previous time.Duration, pending bool) time.Duration {
+	if !pending {
+		return 0
+	}
+	return min(time.Hour, max(time.Minute, 2*previous))
 }
 
 func compactSourceID(uri string) string {
@@ -199,7 +212,9 @@ func requestCompactSource(ctx context.Context, uri string, meta compactRollingSo
 	if meta.LastModified != "" {
 		request.Header.Set("If-Modified-Since", meta.LastModified)
 	}
-	response, body, err := doCompactFeedRequest(request)
+	// Transparent decoding hides Content-Length on close-delimited connections.
+	request.Header.Set("Accept-Encoding", "gzip")
+	response, body, err := doCompactFeedRequest(compactHTTPClient, request)
 	if err != nil {
 		return nil, meta, err
 	}
@@ -207,6 +222,8 @@ func requestCompactSource(ctx context.Context, uri string, meta compactRollingSo
 	modified := compactHTTPLastModified(response.Header.Get("Last-Modified"))
 	conditional := response.Request != nil && (response.Request.Header.Get("If-None-Match") != "" ||
 		response.Request.Header.Get("If-Modified-Since") != "")
+	compressed := strings.EqualFold(response.Header.Get("Content-Encoding"), "gzip")
+	framed := response.ContentLength >= 0 || len(response.TransferEncoding) != 0
 	switch {
 	case response.StatusCode == http.StatusNotModified && conditional:
 		if tag != "" {
@@ -220,9 +237,14 @@ func requestCompactSource(ctx context.Context, uri string, meta compactRollingSo
 		err = fmt.Errorf("304 without a conditional request")
 	case response.StatusCode != http.StatusOK:
 		err = fmt.Errorf("unexpected status %d", response.StatusCode)
-	case response.ContentLength > maxBlocklistBytes:
+	case !compressed && response.ContentLength > maxBlocklistBytes:
 		err = fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
+	case !compressed && !framed:
+		err = errors.New("cannot detect a truncated blocklist: response has no Content-Length, chunked encoding or gzip trailer")
 	default:
+		if compressed {
+			body.body = &compactGzipBody{ReadCloser: body.body, framed: framed}
+		}
 		meta.ETag, meta.LastModified = tag, modified
 		return body, meta, nil
 	}
@@ -272,14 +294,24 @@ func compactHTTPLastModified(value string) string {
 	return ""
 }
 
+// HTTP/2 can buffer 4 MiB per stream while the builder processes names.
+// Keep proxy settings and connection reuse without that read-ahead.
+var compactHTTPClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxResponseHeaderBytes = 256 << 10
+	// Replace the cloned config, which already offers "h2".
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	return &http.Client{Transport: transport}
+}()
+
 // The client deadline would also run while blocklist processing is not reading the body.
 // Count only Do (including redirects) and time spent inside response body reads.
-func doCompactFeedRequest(request *http.Request) (*http.Response, *compactFeedHTTPBody, error) {
-	client := *httpClient
+func doCompactFeedRequest(client *http.Client, request *http.Request) (*http.Response, *compactFeedHTTPBody, error) {
 	ctx, cancel := context.WithCancel(request.Context())
 	request = request.WithContext(ctx)
-	body := &compactFeedHTTPBody{cancel: cancel, remaining: client.Timeout}
-	client.Timeout = 0
+	body := &compactFeedHTTPBody{cancel: cancel, remaining: blocklistHTTPTimeout}
 	started := time.Now()
 	body.timer = time.AfterFunc(body.remaining, cancel)
 	response, err := client.Do(request)
@@ -307,6 +339,29 @@ type compactFeedHTTPBody struct {
 	remaining time.Duration
 }
 
+// Create the reader on the first Read, so that waiting for the gzip header
+// counts against the download's time limit.
+type compactGzipBody struct {
+	io.ReadCloser
+	reader *gzip.Reader
+	framed bool
+}
+
+func (b *compactGzipBody) Read(p []byte) (int, error) {
+	if b.reader == nil {
+		reader, err := gzip.NewReader(b.ReadCloser)
+		if err == io.EOF && !b.framed {
+			// The connection was lost before the first gzip member.
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return 0, err
+		}
+		b.reader = reader
+	}
+	return b.reader.Read(p)
+}
+
 func (b *compactFeedHTTPBody) stop(started time.Time) bool {
 	b.remaining -= time.Since(started)
 	if !b.timer.Stop() || b.remaining <= 0 {
@@ -328,6 +383,10 @@ func (b *compactFeedHTTPBody) Read(p []byte) (int, error) {
 	n, err := b.body.Read(p)
 	if !b.stop(started) {
 		err = context.DeadlineExceeded
+	} else {
+		// Earn a second per 128 KiB decoded. Even a 200 MiB list can
+		// buy at most 1600 extra seconds, never bank more than 30.
+		b.remaining = min(blocklistHTTPTimeout, b.remaining+time.Duration(n)*time.Second/(128<<10))
 	}
 	return n, err
 }
@@ -354,7 +413,7 @@ func (r compactFeedReader) Read(p []byte) (int, error) {
 func (c *compactManager) emitRollingResponse(out io.Writer, body io.Reader) (int, error) {
 	limited := &io.LimitedReader{R: body, N: maxBlocklistBytes + 1}
 	input := compactFeedReader{r: limited, ctx: c.refreshContext}
-	writer := bufio.NewWriterSize(out, 256<<10) // covered by compactStreamMemory
+	writer := bufio.NewWriterSize(out, 64<<10) // covered by compactStreamMemory
 	skipped, err := scanRollingHosts(input, writer, false)
 	if limited.N == 0 {
 		return skipped, fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
