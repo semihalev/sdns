@@ -68,7 +68,13 @@ func (w *rollingBaseWriter) start(p pageLayout) (err error) {
 		return err
 	}
 	w.output.start(w.part, 0, p)
+	w.partHash.Reset()
 	return nil
+}
+
+func (w *rollingBaseWriter) add(code []byte, mask uint64) error {
+	pageHash(&w.partHash, code, mask)
+	return w.output.add(code, mask)
 }
 
 func (w *rollingBaseWriter) close() (err error) {
@@ -81,9 +87,10 @@ func (w *rollingBaseWriter) close() (err error) {
 
 func (w *rollingBaseWriter) finish(ctx context.Context) (p rollingPartMeta, err error) {
 	p = w.meta
-	if p.keyDigest, err = w.output.flush(); err != nil {
+	if err = w.output.flush(); err != nil {
 		return p, err
 	}
+	p.keyDigest = w.partHash.Sum64()
 	if w.hashBuf == nil {
 		w.hashBuf = make([]byte, 32<<10)
 	}
@@ -307,11 +314,6 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	if err := addOwners(mask); err != nil {
 		return m, err
 	}
-	if opt.CheckBuild != nil {
-		if err := opt.CheckBuild(named); err != nil {
-			return m, err
-		}
-	}
 	prepare := func() func(func([]byte, uint64) error) error {
 		sorter.release()
 		pathCount := 0
@@ -350,7 +352,14 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	if first != nil {
 		base = first.Base
 	}
-	layouts, count, err := rollingLayouts(read, base)
+	measure := func(base *Rolling) ([]pageLayout, int, error) {
+		layouts, count, err := rollingLayouts(read, base)
+		if err == nil && opt.CheckBuild != nil {
+			err = opt.CheckBuild(named, count)
+		}
+		return layouts, count, err
+	}
+	layouts, count, err := measure(base)
 	if err != nil {
 		return m, err
 	}
@@ -365,7 +374,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		}
 		if len(active) != before {
 			read = prepare()
-			layouts, count, err = rollingLayouts(read, nil)
+			layouts, count, err = measure(nil)
 			if err != nil {
 				return m, err
 			}
@@ -399,7 +408,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 				return e
 			}
 		}
-		return w.output.add(key, mask)
+		return w.add(key, mask)
 	})
 	if err != nil {
 		return m, err
@@ -505,7 +514,7 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 			return errRolling
 		}
 		if uint16(key[0]) != layouts[part].id {
-			if _, e := output.flush(); e != nil {
+			if e := output.flush(); e != nil {
 				return e
 			}
 			part++
@@ -534,7 +543,7 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 		return out, err
 	}
 	if len(layouts) != 0 {
-		if _, err = output.flush(); err != nil {
+		if err = output.flush(); err != nil {
 			return out, err
 		}
 	}
@@ -803,7 +812,7 @@ func (r *Rolling) foldSlice(ctx context.Context, next *Rolling, parts []rollingL
 				return nil, false, context.Cause(ctx)
 			}
 			if mask := v.run.part.mask(v.index); mask != 0 {
-				if err := w.output.add(v.code, mask); err != nil {
+				if err := w.add(v.code, mask); err != nil {
 					return nil, false, err
 				}
 			}

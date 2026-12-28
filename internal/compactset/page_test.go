@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 type pageBytes []byte
@@ -35,18 +37,20 @@ func buildTestPage(t testing.TB, records map[string]uint64) namePage {
 	b := pageBytes(bytes.Repeat([]byte{0xaa}, int(l.size)+2)) //nolint:gosec // G115: measured page fits int.
 	var w pageWriter
 	w.start(b, 1, l)
+	h := xxhash.New()
 	for _, k := range keys {
+		pageHash(h, []byte(k), records[k])
 		if err := w.add([]byte(k), records[k]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	digest, err := w.flush()
+	err := w.flush()
 	if err != nil || b[0] != 0xaa || b[len(b)-1] != 0xaa {
 		t.Fatalf("page bounds or flush: %v", err)
 	}
 	p := namePage{id: l.id, count: l.count, data: b[1 : len(b)-1]}
-	if got, err := p.check(context.Background(), 64); err != nil || got != digest {
-		t.Fatalf("check: %x, %v; writer digest %x", got, err, digest)
+	if got, err := p.check(context.Background(), 64, nil); err != nil || got != h.Sum64() {
+		t.Fatalf("check: %x, %v; want digest %x", got, err, h.Sum64())
 	}
 	p.accelerate()
 	return p
@@ -96,14 +100,14 @@ func comparePage(t *testing.T, records map[string]uint64) {
 func TestPage(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: deterministic test data.
 	for _, n := range []int{1, 2, 3, 4, 5, 16, 17, 64} {
-		records := map[string]uint64{"\x01": 0, "\x01\x00\x01": 0, "\x01\x00\x03": 0}
+		records := map[string]uint64{"\x01": 1, "\x01\x00\x01": 1, "\x01\x00\x03": 1}
 		for i := range 5000 {
 			code := []byte{1}
 			for range rng.IntN(80) {
 				code = append(code, byte(rng.Uint32()&255))
 			}
 			code = append(code, 1)
-			mask := uint64(1) << (i % n) >> 1
+			mask := uint64(1) << (i % n)
 			if n == 64 {
 				mask = rng.Uint64()
 			}
@@ -111,7 +115,7 @@ func TestPage(t *testing.T) {
 		}
 		comparePage(t, records)
 	}
-	comparePage(t, map[string]uint64{"\xff": 0})
+	comparePage(t, map[string]uint64{"\xff": 1})
 	long := make([]byte, maxCode)
 	records := map[string]uint64{string([]byte{0, 1}): 1 << 63}
 	for i := uint32(1); i < 200; i++ {
@@ -120,23 +124,23 @@ func TestPage(t *testing.T) {
 	}
 	comparePage(t, records)
 	p := buildTestPage(t, records)
-	if _, err := p.check(t.Context(), 63); err == nil {
+	if _, err := p.check(t.Context(), 63, nil); err == nil {
 		t.Fatal("accepted unknown owner")
 	}
 	p.id++
-	if _, err := p.check(t.Context(), 64); err == nil {
+	if _, err := p.check(t.Context(), 64, nil); err == nil {
 		t.Fatal("accepted wrong partition")
 	}
 }
 
 func pageSamples(t testing.TB) []namePage {
-	ps := []namePage{buildTestPage(t, map[string]uint64{"\x00\x80": 0})}
+	ps := []namePage{buildTestPage(t, map[string]uint64{"\x00\x80": 1})}
 	for _, n := range []int{3, 11, 16, 40} {
 		records := make(map[string]uint64)
 		for i := 1; i <= n; i++ {
 			mask := uint64(i) << 32
 			if n == 11 {
-				mask = uint64(i % 3)
+				mask = uint64(i%3 + 1)
 			}
 			records[string([]byte{42, byte(i)})] = mask
 		}
@@ -147,7 +151,7 @@ func pageSamples(t testing.TB) []namePage {
 
 func exercisePage(t *testing.T, p namePage) {
 	t.Helper()
-	if _, err := p.check(t.Context(), 64); err != nil {
+	if _, err := p.check(t.Context(), 64, nil); err != nil {
 		return
 	}
 	var c, seek pageCursor
@@ -167,7 +171,7 @@ func TestPageCorruption(t *testing.T) {
 		for i := range p.data {
 			cut := p
 			cut.data = p.data[:i:i]
-			if _, err := cut.check(t.Context(), 64); err == nil {
+			if _, err := cut.check(t.Context(), 64, nil); err == nil {
 				t.Fatalf("accepted truncation at byte %d/%d", i, len(p.data))
 			}
 			for bit := range 8 {
@@ -194,7 +198,7 @@ func TestPageNames(t *testing.T) {
 	for id, records := range groups {
 		comparePage(t, records)
 		p := buildTestPage(t, records)
-		if _, err := p.check(t.Context(), 1); err != nil {
+		if _, err := p.check(t.Context(), 1, nil); err != nil {
 			t.Fatal(err)
 		}
 		if p.shortest != shortest[id] {

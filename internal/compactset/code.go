@@ -284,21 +284,19 @@ func isWildcard(code []byte) bool {
 	return ok && bytes.HasPrefix(name, []byte("*."))
 }
 
-// The caller supplies space for both returned codes. This keeps ordinary
-// queries from zeroing two maximum-size (over 2 KiB each) stack buffers.
+// The caller supplies a smaller stack buffer for ordinary queries.
 type queryCodes struct {
-	name      []byte
-	end, n    int
-	w         codeBits
-	m         *codeModel
-	buf, wild []byte
+	name   []byte
+	end, n int
+	w      codeBits
+	m      *codeModel
+	buf    []byte
 }
 
 // Return by value: assigning name and storage through a pointer receiver
 // makes both escape to the heap, even when the setter is inlined.
 func newQueryCodes(name, storage []byte) queryCodes {
-	n := len(storage) / 2
-	q := queryCodes{name: name, buf: storage[:0:n], wild: storage[n:n]}
+	q := queryCodes{name: name, buf: storage[:0]}
 	if len(name) == 0 || len(name) > MaxKey || bytes.IndexByte(name, '\n') >= 0 {
 		q.end = -1
 		return q
@@ -310,9 +308,9 @@ func newQueryCodes(name, storage []byte) queryCodes {
 	return q
 }
 
-func (q *queryCodes) next() (suffix, exact, wildcard []byte, ok bool) {
+func (q *queryCodes) next() (offset int, exact []byte) {
 	if q.end < 0 {
-		return
+		return 0, nil
 	}
 	b := q.buf[:q.n]
 	for {
@@ -332,7 +330,13 @@ func (q *queryCodes) next() (suffix, exact, wildcard []byte, ok bool) {
 		}
 	}
 	q.n = len(b)
+	return q.end + 1, q.w.finish(b)
+}
+
+// Overwrite the exact terminator, leaving the prefix and pending bits
+// intact for the next label.
+func (q *queryCodes) wildcard() []byte {
 	t := q.w
-	wildcard = t.label(q.m, append(q.wild[:0], b...), []byte(".*"))
-	return q.name[q.end+1:], q.w.finish(b), t.finish(wildcard), true
+	b := t.label(q.m, q.buf[:q.n], []byte(".*"))
+	return t.finish(b)
 }

@@ -1,10 +1,8 @@
 package blocklist
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/bits"
 	"runtime"
@@ -190,41 +188,10 @@ func (b *BlockList) keepRollingRun(workspace, held, size uint64) bool {
 	return err == nil && free >= compactDeviceReserve+2*size
 }
 
-// HTTP bodies may have no known length. Charge normalized input per buffered write.
-type rollingInstallInput struct {
-	manager   *compactManager
-	available uint64
-	bytes     uint64
-	names     uint64
-}
-
-func (i *rollingInstallInput) wrap(out io.Writer) io.Writer {
-	if !compactRollingLinuxAdmission {
-		return out
-	}
-	return rollingInstallWriter{i, out}
-}
-
-type rollingInstallWriter struct {
-	*rollingInstallInput
-	out io.Writer
-}
-
-func (w rollingInstallWriter) Write(p []byte) (int, error) {
-	w.bytes = compactSizeAdd(w.bytes, uint64(len(p)))
-	w.names = compactSizeAdd(w.names, uint64(bytes.Count(p, []byte{'\n'}))) //nolint:gosec // bytes.Count is nonnegative
-	working := rollingInstallMemory(w.names, w.bytes)
-	if err := w.manager.checkRollingReplacement("install input", w.available, working, w.names, 0); err != nil {
-		return 0, err
-	}
-	return w.out.Write(p)
-}
-
-func rollingInstallMemory(names, bytes uint64) uint64 {
-	// The page-rounded two-feed store took 6.7 bytes per name. Budget
-	// eight, or a quarter of the input for unusually long names. Sorting
-	// retains only admitted runs; these pages can be reclaimed after sync.
-	return compactSizeAdd(rollingInstallWorkspace, max(compactSizeMul(8, names), bytes/4))
+func rollingInstallMemory(names uint64) uint64 {
+	// Sorted runs spill unless separately admitted. Budget output pages
+	// only for distinct names (6.7 bytes per name on the two-feed store).
+	return compactSizeAdd(rollingInstallWorkspace, compactSizeMul(8, names))
 }
 
 // firstSegmentLimit caps the names added as a segment on the first load.

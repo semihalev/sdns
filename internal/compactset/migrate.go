@@ -40,6 +40,40 @@ func CheckV4Layout(m RollingManifest) error {
 	return m.checkLayout(1 << 16)
 }
 
+// V4Files lists the files needed to retry a migration. Never return a
+// partial set: one unreadable catalog could hide many live partitions.
+func V4Files(ctx context.Context, dir string, m RollingManifest) (map[string]bool, error) {
+	if err := CheckV4Layout(m); err != nil {
+		return nil, err
+	}
+	files := make(map[string]bool)
+	for _, seg := range m.Segments {
+		if !rollingArtifactName(seg.Name, v4SegmentPrefix, ".bin", false) {
+			return nil, errRolling
+		}
+		files[seg.Name] = true
+	}
+	for _, slice := range m.Slices {
+		files[slice.Catalog.Name] = true
+	}
+	err := walkV4Catalogs(ctx, dir, m, func(_ uint32, base []byte, _ uint64) error {
+		if base != nil {
+			part, mask := v4PartitionFiles(base)
+			files[part], files[mask] = true, true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func v4PartitionFiles(base []byte) (string, string) {
+	name := fmt.Sprintf("%04x-%x", le.Uint16(base), base[6:22])
+	return v4Part + name + ".psn", v4Mask + name + ".bin"
+}
+
 // MigrateV4 stages a new base without modifying the old generation. The caller
 // publishes just the rolling portion of its checkpoint, keeping the same journal.
 // The count difference is the number of live names too long for DNS queries.
@@ -231,16 +265,10 @@ func (s *v4Scan) scan(ctx context.Context, m RollingManifest) error {
 			return fmt.Errorf("rolling segment %s: %w", seg.Name, err)
 		}
 	}
-	for _, slice := range m.Slices {
-		data, err := rollingMapReference(ctx, s.dir, v4Catalog, slice.Catalog)
-		if err != nil {
-			return err
-		}
-		err = s.catalog(ctx, slice, data)
-		_ = unmapFile(data)
-		if err != nil {
-			return fmt.Errorf("rolling catalog %s: %w", slice.Catalog.Name, err)
-		}
+	if err := walkV4Catalogs(ctx, s.dir, m, func(id uint32, base []byte, folded uint64) error {
+		return s.catalogEntry(ctx, id, base, folded)
+	}); err != nil {
+		return err
 	}
 	if s.count != int64(m.Count) {
 		return fmt.Errorf("%w: manifest count %d, found %d", errRolling, m.Count, s.count)
@@ -248,7 +276,22 @@ func (s *v4Scan) scan(ctx context.Context, m RollingManifest) error {
 	return nil
 }
 
-func (s *v4Scan) catalog(ctx context.Context, slice rollingSlice, data []byte) error {
+func walkV4Catalogs(ctx context.Context, dir string, m RollingManifest, visit func(uint32, []byte, uint64) error) error {
+	for _, slice := range m.Slices {
+		data, err := rollingMapReference(ctx, dir, v4Catalog, slice.Catalog)
+		if err != nil {
+			return err
+		}
+		err = walkV4Catalog(slice, data, visit)
+		_ = unmapFile(data)
+		if err != nil {
+			return fmt.Errorf("rolling catalog %s: %w", slice.Catalog.Name, err)
+		}
+	}
+	return nil
+}
+
+func walkV4Catalog(slice rollingSlice, data []byte, visit func(uint32, []byte, uint64) error) error {
 	if len(data) < 20 || string(data[:8]) != "CMPRCAT4" || le.Uint32(data[12:]) != slice.Start || le.Uint32(data[16:]) != slice.End ||
 		uint64(len(data)) != 20+uint64(le.Uint32(data[8:]))*v4Entry {
 		return errRolling
@@ -259,29 +302,8 @@ func (s *v4Scan) catalog(ctx context.Context, slice rollingSlice, data []byte) e
 		if len(entries) != 0 && uint32(le.Uint16(entries)) == id {
 			base, entries = entries[:v4Entry], entries[v4Entry:]
 		}
-		n := 1
-		for i := range s.segments {
-			seg := &s.segments[i]
-			e := seg.entries
-			if len(e) == 10 || uint32(le.Uint16(e)) != id {
-				continue
-			}
-			seg.entries = e[10:]
-			run := seg.data[le.Uint32(e[2:]):le.Uint32(e[12:])]
-			count := le.Uint32(e[16:]) - le.Uint32(e[6:])
-			if int64(count)*int64(s.width) > int64(len(run)) {
-				return errRolling
-			}
-			end := len(run) - int(count)*s.width
-			if err := s.runs[n].start(le.Uint16(e), run[:end], run[end:], count, seg); err != nil {
-				return err
-			}
-			n++
-		}
-		if base != nil || n > 1 {
-			if err := s.partition(ctx, base, n, slice.FoldedThrough); err != nil {
-				return err
-			}
+		if err := visit(id, base, slice.FoldedThrough); err != nil {
+			return err
 		}
 	}
 	if len(entries) != 0 {
@@ -290,17 +312,43 @@ func (s *v4Scan) catalog(ctx context.Context, slice rollingSlice, data []byte) e
 	return nil
 }
 
+func (s *v4Scan) catalogEntry(ctx context.Context, id uint32, base []byte, folded uint64) error {
+	n := 1
+	for i := range s.segments {
+		seg := &s.segments[i]
+		e := seg.entries
+		if len(e) == 10 || uint32(le.Uint16(e)) != id {
+			continue
+		}
+		seg.entries = e[10:]
+		run := seg.data[le.Uint32(e[2:]):le.Uint32(e[12:])]
+		count := le.Uint32(e[16:]) - le.Uint32(e[6:])
+		if int64(count)*int64(s.width) > int64(len(run)) {
+			return errRolling
+		}
+		end := len(run) - int(count)*s.width
+		if err := s.runs[n].start(le.Uint16(e), run[:end], run[end:], count, seg); err != nil {
+			return err
+		}
+		n++
+	}
+	if base != nil || n > 1 {
+		return s.partition(ctx, base, n, folded)
+	}
+	return nil
+}
+
 func (s *v4Scan) partition(ctx context.Context, base []byte, n int, folded uint64) error {
 	runs := s.runs[1:n]
 	if base != nil {
 		id, count := le.Uint16(base), le.Uint32(base[2:])
-		name := fmt.Sprintf("%04x-%x", id, base[6:22])
-		data, err := rollingMapFile(ctx, filepath.Join(s.dir, v4Part+name+".psn"), 4, le.Uint64(base[30:]))
+		part, mask := v4PartitionFiles(base)
+		data, err := rollingMapFile(ctx, filepath.Join(s.dir, part), 4, le.Uint64(base[30:]))
 		if err != nil {
 			return err
 		}
 		defer unmapFile(data)
-		masks, err := rollingMapFile(ctx, filepath.Join(s.dir, v4Mask+name+".bin"), 1, le.Uint64(base[38:]))
+		masks, err := rollingMapFile(ctx, filepath.Join(s.dir, mask), 1, le.Uint64(base[38:]))
 		if err != nil {
 			return err
 		}
@@ -325,6 +373,7 @@ func (s *v4Scan) partition(ctx context.Context, base []byte, n int, folded uint6
 		}
 		var key []byte
 		var mask uint64
+		var owner int
 		// Base first, then segments in sequence order. The newest applicable
 		// record replaces the entire mask, including a zero (deletion).
 		for i := range runs {
@@ -333,7 +382,7 @@ func (s *v4Scan) partition(ctx context.Context, base []byte, n int, folded uint6
 				continue
 			}
 			if key == nil || bytes.Compare(r.key, key) < 0 {
-				key, mask = r.key, 0
+				key, mask, owner = r.key, 0, i
 			}
 			if bytes.Equal(key, r.key) && (r.segment == nil || r.segment.sequence > folded) {
 				mask = r.mask
@@ -354,8 +403,8 @@ func (s *v4Scan) partition(ctx context.Context, base []byte, n int, folded uint6
 				}
 			}
 		}
-		// The first matching cursor owns key. Advance it last.
-		for i := len(runs) - 1; i >= 0; i-- {
+		// Advancing the first matching cursor overwrites key. Stop there.
+		for i := len(runs) - 1; i >= owner; i-- {
 			if bytes.Equal(runs[i].key, key) {
 				if err := runs[i].advance(s); err != nil {
 					return err

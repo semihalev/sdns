@@ -125,17 +125,14 @@ func onlyCompactFeedFailures(err error) bool {
 	}
 }
 
-func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody, wrap func(io.Writer) io.Writer) compactKeyPipe {
+func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody) compactKeyPipe {
 	return openCompactKeyPipe(func(w io.Writer) error {
-		if wrap != nil {
-			w = wrap(w)
-		}
 		skipped, err := c.emitRollingResponse(w, body)
 		err = errors.Join(err, body.Close())
 		if skipped != 0 && err == nil {
 			zlog.Warn("Skipped malformed compact blocklist rows", "feed_id", compactSourceID(uri), "rows", skipped)
 		}
-		if err != nil && !errors.Is(err, errRollingRAM) {
+		if err != nil {
 			err = compactFeedFailure{compactFeedError(uris, uri, err)}
 		}
 		return err
@@ -431,17 +428,30 @@ rows:
 		if len(names) == 0 {
 			names = first
 		}
+		valid := validRollingName
+		if local {
+			valid = utf8.Valid
+		}
 		// Validate the whole row before writing any of its aliases.
 		for field := range bytes.FieldsSeq(names) {
-			if !validRollingName(field, local) {
+			if !valid(field) {
 				skipped++
 				continue rows
 			}
 		}
+		oversized := false
 		for field := range bytes.FieldsSeq(names) {
+			// Drop only the long name, as the conversion from version 4 does.
+			if local && (len(field) > compactset.MaxKey || len(field) == compactset.MaxKey && !dns.IsFqdn(string(field))) {
+				oversized = true
+				continue
+			}
 			if err := emitRollingName(out, field, local); err != nil {
 				return skipped, err
 			}
+		}
+		if oversized {
+			skipped++
 		}
 		usable = true
 	}
@@ -474,14 +484,11 @@ func rollingIPAddress(field []byte) bool {
 	return err == nil
 }
 
-func validRollingName(field []byte, local bool) bool {
+func validRollingName(field []byte) bool {
 	if !utf8.Valid(field) {
 		return false
 	}
 	name := string(field)
-	if local {
-		return len(name) < compactset.MaxKey || len(name) == compactset.MaxKey && dns.IsFqdn(name)
-	}
 	_, ok := dns.IsDomainName(name)
 	return ok && dns.IsFqdn(dns.Fqdn(name))
 }

@@ -196,8 +196,11 @@ func (p *namePage) search(code []byte, lo int) int {
 	return lo - 1
 }
 
+// The initial prefix length in bits at each block restart is part of the file format.
+const pageInitialPrefix = 16
+
 // A block begins with a byte-aligned length and literal code. Subsequent
-// records store the change in common prefix (initially 16 bits), then the
+// records store the change in common prefix length, then the
 // number of bits after the first difference. The differing bit is always
 // one, as is the last significant bit. Neither is stored, even when they
 // coincide. Only the intervening bits follow the header.
@@ -315,7 +318,7 @@ func (p *namePage) find(code []byte) int {
 	}
 	end := len(code)*8 - bits.TrailingZeros8(code[len(code)-1])
 	diff := pageCommon(first, code)
-	prev, pos := 16, 0
+	prev, pos := pageInitialPrefix, 0
 	limit := min(pageBlock, int(p.count)-rank)
 	for i := 1; i < limit; i++ {
 		prefix, tail, next := pageHeader(b, pos, prev)
@@ -398,7 +401,7 @@ func (c *pageCursor) advance() {
 	}
 	if c.index%pageBlock == 0 {
 		first, b := pageFirst(c.page.block(c.index / pageBlock))
-		c.block, c.pos, c.prefix = b, 0, 16
+		c.block, c.pos, c.prefix = b, 0, pageInitialPrefix
 		c.code = append(c.code[:0], first...)
 		return
 	}
@@ -458,7 +461,9 @@ func pageHash(h *xxhash.Digest, code []byte, mask uint64) {
 	_, _ = h.Write(code)
 }
 
-func (p *namePage) check(ctx context.Context, owners int) (uint64, error) {
+// Base pages have a catalog digest. Segment pages can contain tombstones
+// and every key, including a deletion, must be covered by the filter.
+func (p *namePage) check(ctx context.Context, owners int, segment *rollingSegmentMap) (uint64, error) {
 	b := p.data
 	if p.count == 0 || uint64(p.count) > math.MaxInt || len(b) > pageMaxSize ||
 		int64(len(b)) < pageMinSize(p.count) || owners < 0 || owners > 64 {
@@ -483,7 +488,10 @@ func (p *namePage) check(ctx context.Context, owners int) (uint64, error) {
 	var masks pagePalette
 	var buf [maxCode + 4]byte
 	code := buf[:0]
-	h := xxhash.New()
+	var h xxhash.Digest
+	if segment == nil {
+		h.Reset()
+	}
 	off := int(start)
 	shortest, wildcards := maxCode, false
 	for i := 0; i < int(p.count); {
@@ -515,7 +523,7 @@ func (p *namePage) check(ctx context.Context, owners int) (uint64, error) {
 		}
 		off += head + size
 		block := b[off:]
-		prev, pos := 16, 0
+		prev, pos := pageInitialPrefix, 0
 		code = append(code[:0], first...)
 		for j := 0; j < pageBlock && i < int(p.count); j++ {
 			if j != 0 {
@@ -536,8 +544,6 @@ func (p *namePage) check(ctx context.Context, owners int) (uint64, error) {
 				}
 				code = pageDecode(code, block, next, prefix, tail)
 			}
-			shortest = min(shortest, len(code))
-			wildcards = wildcards || isWildcard(code)
 			s := p.selector(i)
 			if n != 0 && s >= n {
 				return 0, errRolling
@@ -547,7 +553,19 @@ func (p *namePage) check(ctx context.Context, owners int) (uint64, error) {
 			if mask>>owners != 0 || n != 0 && (s >= masks.n || masks.values[s] != mask) {
 				return 0, errRolling
 			}
-			pageHash(h, code, mask)
+			if segment == nil {
+				if mask == 0 {
+					return 0, errRolling
+				}
+				shortest = min(shortest, len(code))
+				wildcards = wildcards || isWildcard(code)
+				pageHash(&h, code, mask)
+			} else {
+				hash := xxhash.Sum64(code)
+				if !segment.mayContain(uint32(hash>>32), rollingFilterBits(hash)) {
+					return 0, errRolling
+				}
+			}
 			i++
 		}
 		if pos&7 != 0 && block[pos/8]<<(pos&7) != 0 {
@@ -557,6 +575,9 @@ func (p *namePage) check(ctx context.Context, owners int) (uint64, error) {
 	}
 	if off != limit || width != masks.width || n != masks.length(p.count) {
 		return 0, errRolling
+	}
+	if segment != nil {
+		return 0, nil
 	}
 	p.shortest, p.wildcards = shortest, wildcards
 	return h.Sum64(), nil
@@ -605,7 +626,7 @@ func (m *pageMeasure) add(code []byte, mask uint64) error {
 		return errRolling
 	}
 	if p.count%pageBlock == 0 {
-		m.prefix, m.pos = 16, 8+8*len(code)
+		m.prefix, m.pos = pageInitialPrefix, 8+8*len(code)
 		if len(code) >= 256 {
 			m.pos += 16
 		}
@@ -670,7 +691,6 @@ type pageWriter struct {
 	layout pageLayout
 	origin int64
 	count  uint32
-	hash   xxhash.Digest
 	prev   []byte
 	prefix int
 	pos    int
@@ -683,7 +703,6 @@ type pageWriter struct {
 
 func (w *pageWriter) start(f io.WriterAt, origin int64, l pageLayout) {
 	w.layout, w.origin, w.count, w.pos = l, origin, 0, 0
-	w.hash.Reset()
 	w.prev = w.prev[:0]
 	index, body := origin+l.indexStart(), origin+l.bodyStart()
 	w.masks = pageStream{f, origin, index, w.maskBuf[:], 2}
@@ -760,7 +779,7 @@ func (w *pageWriter) restart(code []byte) error {
 		s.n++
 	}
 	s.n += copy(s.buf[s.n:], code)
-	w.prefix = 16
+	w.prefix = pageInitialPrefix
 	return nil
 }
 
@@ -817,13 +836,12 @@ func (w *pageWriter) add(code []byte, mask uint64) error {
 	}
 	w.count++
 	w.prev = append(w.prev[:0], code...)
-	pageHash(&w.hash, code, mask)
 	return nil
 }
 
-func (w *pageWriter) flush() (uint64, error) {
+func (w *pageWriter) flush() error {
 	if w.count != w.layout.count {
-		return 0, errRolling
+		return errRolling
 	}
 	if w.pos != 0 {
 		w.keys.n++
@@ -832,11 +850,11 @@ func (w *pageWriter) flush() (uint64, error) {
 	w.keys.n += pageGuard
 	for _, s := range []*pageStream{&w.masks, &w.index, &w.keys} {
 		if err := s.flush(); err != nil {
-			return 0, err
+			return err
 		}
 		if s.off != s.end {
-			return 0, errRolling
+			return errRolling
 		}
 	}
-	return w.hash.Sum64(), nil
+	return nil
 }

@@ -15,13 +15,27 @@ func TestCodeModel(t *testing.T) {
 	}
 }
 
+func TestStoredNameCodes(t *testing.T) {
+	for name, want := range map[string]string{
+		"example.com.": "08542d19",
+		`a\.b.c.`:      "63bfc5ff9720",
+		"*.example.":   "e9f9f5bef3e1a0",
+		"example.com":  "ffa15808542d19",
+		"a.":           "d2",
+	} {
+		if got := fmt.Sprintf("%x", appendCode(nil, []byte(name))); got != want {
+			t.Errorf("%q: got %s, want %s", name, got, want)
+		}
+	}
+}
+
 var awkwardNames = []string{
 	".", "..", "...", "a", "a.", "a..", ".a.", "a..b.c.", ".a..b.c", "*", "*.", "*.example.", "example.", "_a._b.", "EXAMPLE.", "\xff.\x00\x80.", `a\.b.c.`, `a\\.b.c.`, `a\\\.b.c`, `\255.\000.`, strings.Repeat("\xff", MaxKey), strings.Repeat(".", MaxKey),
 }
 
 func TestNameCodes(t *testing.T) {
 	seen := map[string]string{}
-	var storage [2 * (maxCode + 5)]byte
+	var storage [maxCode + 5]byte
 	for _, key := range awkwardNames {
 		name := []byte(key)
 		code := appendCode(nil, name)
@@ -42,21 +56,28 @@ func TestNameCodes(t *testing.T) {
 		}
 		q := newQueryCodes(name, storage[:])
 		for {
-			suffix, exact, wild, ok := q.next()
-			if !ok {
+			off, exact := q.next()
+			if exact == nil {
 				break
 			}
-			if !suffixes[string(suffix)] || !bytes.Equal(exact, appendCode(nil, suffix)) || !bytes.Equal(wild, appendCode(nil, append([]byte("*."), suffix...))) {
-				t.Fatalf("%q: bad suffix %q exact %x wildcard %x", name, suffix, exact, wild)
-			}
-			if len(suffix)+2 <= MaxKey && !isWildcard(wild) {
-				t.Fatalf("%q: wildcard for suffix %q not recognised", key, suffix)
+			suffix := name[off:]
+			if !suffixes[string(suffix)] || !bytes.Equal(exact, appendCode(nil, suffix)) {
+				t.Fatalf("%q: bad suffix %q exact %x", name, suffix, exact)
 			}
 			delete(suffixes, string(suffix))
 			n := len(exact)*8 - 1 - bits.TrailingZeros8(exact[len(exact)-1])
 			for j := range n {
 				if (exact[j/8]^code[j/8])&(128>>(j%8)) != 0 {
 					t.Fatalf("%q: %q not a prefix at bit %d", key, suffix, j)
+				}
+			}
+			if off != 0 {
+				wild := q.wildcard()
+				if !bytes.Equal(wild, appendCode(nil, append([]byte("*."), suffix...))) {
+					t.Fatalf("%q: bad wildcard for suffix %q: %x", key, suffix, wild)
+				}
+				if len(suffix)+2 <= MaxKey && !isWildcard(wild) {
+					t.Fatalf("%q: wildcard for suffix %q not recognised", key, suffix)
 				}
 			}
 		}
@@ -70,10 +91,10 @@ func TestQueryRejectsNewline(t *testing.T) {
 	// Leading newline would alias the missing-final-dot marker. A newline
 	// in a later label must also reject the query before yielding a parent.
 	for _, name := range []string{"\nexample.", "bad\nlabel.example."} {
-		var storage [512]byte
+		var storage [256]byte
 		q := newQueryCodes([]byte(name), storage[:])
-		if suffix, _, _, ok := q.next(); ok {
-			t.Fatalf("invalid query %q yielded suffix %q", name, suffix)
+		if off, code := q.next(); code != nil {
+			t.Fatalf("invalid query %q yielded offset %d", name, off)
 		}
 	}
 }
@@ -136,12 +157,13 @@ func BenchmarkNameCode(b *testing.B) {
 	})
 	b.Run("suffixes", func(b *testing.B) {
 		for b.Loop() {
-			var storage [512]byte
+			var storage [256]byte
 			q := newQueryCodes(name, storage[:])
 			for {
-				if _, _, _, ok := q.next(); !ok {
+				if off, _ := q.next(); off == 0 {
 					break
 				}
+				q.wildcard()
 			}
 		}
 	})

@@ -1173,7 +1173,7 @@ func TestCompactMigrationReopenRefusal(t *testing.T) {
 	testCompactMigrationRetry(t, true)
 }
 
-func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
+func compactMigrationFixture(t *testing.T) string {
 	t.Helper()
 	if !compactSupported {
 		t.Skip("compact blocklist requires Linux or macOS")
@@ -1206,6 +1206,111 @@ func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
 			t.Fatal(e)
 		}
 	}
+	return dir
+}
+
+func TestCompactMigrationCleanup(t *testing.T) {
+	for _, state := range []string{"intact", "bad catalog", "missing journal", "missing segment"} {
+		t.Run(state, func(t *testing.T) {
+			dir := compactMigrationFixture(t)
+			m, err := readCompactManifest(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, gen, _ := compactJournalGeneration(m.Journal)
+			old := []string{
+				"rolling-part-0001-0123456789abcdef0123456789abcdef.psn",
+				compactJournalName(token, gen-1), compactJournalName(strings.Repeat("1", 32), gen),
+			}
+			for _, name := range old {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch state {
+			case "missing journal":
+				err = os.Remove(filepath.Join(dir, m.Journal))
+			case "missing segment":
+				err = os.Remove(filepath.Join(dir, m.Rolling.Segments[0].Name))
+			case "bad catalog":
+				err = os.WriteFile(filepath.Join(dir, m.Rolling.Slices[0].Catalog.Name), []byte("bad"), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &compactManager{dir: dir, pending: make(map[string]bool), admissionObserver: compactTestAdmission()}
+			b := &BlockList{compact: c, cfg: &config.Config{}}
+			c.admissionObserver.disk = func(stage string) (compactAdmissionDisk, error) {
+				for _, name := range old {
+					if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+						return compactAdmissionDisk{available: compactDeviceReserve, capacity: 128 << 20, block: 4096}, nil
+					}
+				}
+				return compactTestAdmission().disk(stage)
+			}
+			c.refreshContext, c.cancelRefresh = context.WithCancel(t.Context())
+			err = b.restoreCompactCheckpoint(m)
+			if state == "intact" && (err != nil || !c.contains([]byte("pending.example."))) {
+				t.Fatalf("migration with retired files: %v, pending %v", err, c.pending)
+			}
+			if e := b.Close(); e != nil {
+				t.Fatal(e)
+			}
+			if state != "intact" {
+				after, e := os.ReadDir(dir)
+				if err == nil || e != nil || !slices.EqualFunc(before, after, func(a, b os.DirEntry) bool { return a.Name() == b.Name() }) {
+					t.Fatalf("restore %v, directory %v, %v", err, after, e)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactMigrationUncertainCommit(t *testing.T) {
+	dir := compactMigrationFixture(t)
+	before, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := range 2 {
+		m, err := readCompactManifest(dir)
+		if err != nil || m.Rolling.Version != 4+pass {
+			t.Fatalf("pass %d: manifest %v, %v", pass, m, err)
+		}
+		c := &compactManager{dir: dir, pending: make(map[string]bool), admissionObserver: compactTestAdmission()}
+		c.refreshContext, c.cancelRefresh = context.WithCancel(t.Context())
+		b := &BlockList{compact: c, cfg: &config.Config{}}
+		if pass == 0 {
+			c.syncDirectory = func(*os.File) error { return syscall.EIO }
+		}
+		err = b.restoreCompactCheckpoint(m)
+		if pass == 0 {
+			if !errors.Is(err, errCompactUncertainCommit) || !errors.Is(err, syscall.EIO) {
+				t.Fatal(err)
+			}
+		} else if err != nil || !c.contains([]byte("pending.example.")) || !c.contains([]byte("local.example.")) {
+			t.Fatalf("offline restart: %v, pending %v", err, c.pending)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if pass == 0 {
+			for _, file := range before {
+				if _, err := os.Stat(filepath.Join(dir, file.Name())); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
+	t.Helper()
+	dir := compactMigrationFixture(t)
 	before, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -1257,6 +1362,15 @@ func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
 		}
 		if c.manifest.Rolling.Count != old.Rolling.Count-1 || len(c.pending) != 2 {
 			t.Fatalf("pass %d: expected only the oversized local name and journal edit to be skipped", pass)
+		}
+		if pass == 1 {
+			// Recreate the fixture's local owner as a single hosts row.
+			cfg := compactConfig(t)
+			writeCompactLocal(t, cfg.BlockListDir, "0.0.0.0 local.example "+strings.Repeat("y", compactset.MaxKey)+"\n")
+			fresh := compactFixture(t, cfg)
+			if fresh.Length() != 1 || !fresh.compact.contains([]byte("local.example.")) || !c.contains([]byte("local.example.")) {
+				t.Fatal("fresh and converted local owners must both retain local.example")
+			}
 		}
 		if b.Set("*." + strings.Repeat("w", 1264) + ".") {
 			t.Fatal("accepted oversized API edit")
@@ -1597,7 +1711,7 @@ func TestFirstSegmentLimit(t *testing.T) {
 			t.Errorf("%d retained: negative limit %d", retained, limit)
 			continue
 		}
-		if open, build := rollingColdReserve(names, retained+uint64(limit)), rollingInstallMemory(names, 0); limit > 0 && open > build {
+		if open, build := rollingColdReserve(names, retained+uint64(limit)), rollingInstallMemory(names); limit > 0 && open > build {
 			t.Errorf("%d retained: limit %d needs %d bytes to open, %d to build", retained, limit, open, build)
 		}
 	}
@@ -2328,10 +2442,11 @@ func TestCompactRemoteHostsParsing(t *testing.T) {
 func TestCompactLocalHostsParsing(t *testing.T) {
 	var out strings.Builder
 	writer := bufio.NewWriter(&out)
-	if skipped, err := scanRollingHosts(strings.NewReader("ignored-column UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n"), writer, true); err != nil || skipped != 1 {
+	input := "ignored-column UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n0.0.0.0 left.test " + strings.Repeat("x", compactset.MaxKey+1) + " right.test\n"
+	if skipped, err := scanRollingHosts(strings.NewReader(input), writer, true); err != nil || skipped != 2 {
 		t.Fatalf("local skipped %d, error %v", skipped, err)
 	}
-	if err := writer.Flush(); err != nil || out.String() != "upper..test.\n" {
+	if err := writer.Flush(); err != nil || out.String() != "upper..test.\nleft.test.\nright.test.\n" {
 		t.Fatalf("local parse = %q, %v", out.String(), err)
 	}
 }
@@ -2736,11 +2851,16 @@ func TestCompactLocalOpenedDirectoryCannotAliasStore(t *testing.T) {
 }
 
 func TestCompactLocalSkipsOversizeName(t *testing.T) {
+	long := strings.Repeat("x", compactset.MaxKey)
+	row := "0.0.0.0 " + long + " new.test " + long + "\n"
+	if skipped, err := scanRollingHosts(strings.NewReader(row), bufio.NewWriter(io.Discard), true); err != nil || skipped != 1 {
+		t.Fatalf("two oversized aliases: skipped %d rows, error %v", skipped, err)
+	}
 	cfg := compactConfig(t)
 	writeCompactLocal(t, cfg.BlockListDir, "kept.test\n")
 	b := compactFixture(t, cfg)
 	// The row fits the reader, but appending the final dot exceeds MaxKey.
-	writeCompactLocal(t, cfg.BlockListDir, strings.Repeat("x", compactset.MaxKey)+"\nnew.test\n")
+	writeCompactLocal(t, cfg.BlockListDir, long+"\n"+row)
 	if err := b.refreshRolling(false); err != nil {
 		t.Fatal(err)
 	}

@@ -19,9 +19,9 @@ import (
 // twice on owner 3 (a0 -> a1, z0/z1/z2 -> z1/z3 -> z2/z4), folding one
 // slice each time. The first diff adds a 65,535-byte key; the second deletes it.
 // Includes one oversized local name, a checkpoint and two pending journals.
-func v4Fixture(t *testing.T, damage string) (RollingOptions, RollingManifest) {
+func v4Fixture(t *testing.T, archive, damage string) (RollingOptions, RollingManifest) {
 	t.Helper()
-	f, err := os.Open("testdata/v4.tar.gz")
+	f, err := os.DirFS("testdata").Open(archive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func v4Fixture(t *testing.T, damage string) (RollingOptions, RollingManifest) {
 }
 
 func TestMigrateV4RejectsDamageToCount(t *testing.T) {
-	opt, old := v4Fixture(t, "")
+	opt, old := v4Fixture(t, "v4.tar.gz", "")
 	// Matching the count after skipping the oversized name isn't enough.
 	old.Count--
 	if _, err := MigrateV4(t.Context(), opt, 8<<20, old); err == nil || !strings.Contains(err.Error(), "manifest count") {
@@ -73,7 +73,20 @@ func TestMigrateV4RejectsDamageToCount(t *testing.T) {
 }
 
 func TestMigrateV4(t *testing.T) {
-	opt, old := v4Fixture(t, "")
+	opt, old := v4Fixture(t, "v4.tar.gz", "")
+	files, err := V4Files(t.Context(), opt.Dir, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(opt.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !files[entry.Name()] {
+			t.Errorf("missing v4 file %q", entry.Name())
+		}
+	}
 	// A refused write must leave the entire old generation available for retry.
 	opt.AdmitWrite = func(uint64, uint64) error { return syscall.ENOSPC }
 	if _, err := MigrateV4(t.Context(), opt, 8<<20, old); !errors.Is(err, syscall.ENOSPC) {
@@ -104,10 +117,32 @@ func TestMigrateV4(t *testing.T) {
 	}
 }
 
+func TestMigrateV4Collision(t *testing.T) {
+	// In v1.9.3 the folded deletion of ab0. precedes ab1. in a segment.
+	// Advancing past it must not skip ab1. in the base.
+	opt, old := v4Fixture(t, "v4-collision.tar.gz", "")
+	m, err := MigrateV4(t.Context(), opt, 8<<20, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rollingTestOpen(t, opt, m)
+	defer rollingTestClose(t, r)
+	for name, want := range map[string]uint64{"zz.": 4, "ab0.": 0, "ab1.": 4} {
+		if got := r.OwnerMask([]byte(name)); got != want {
+			t.Errorf("%s: got mask %x, want %x", name, got, want)
+		}
+	}
+}
+
 func TestMigrateV4RejectsDamage(t *testing.T) {
 	for _, prefix := range []string{v4Catalog, v4SegmentPrefix, v4Part, v4Mask} {
 		t.Run(prefix, func(t *testing.T) {
-			opt, m := v4Fixture(t, prefix)
+			opt, m := v4Fixture(t, "v4.tar.gz", prefix)
+			if prefix == v4Catalog {
+				if files, err := V4Files(t.Context(), opt.Dir, m); err == nil || files != nil {
+					t.Fatalf("corrupt catalog returned %v, %v", files, err)
+				}
+			}
 			if _, err := MigrateV4(t.Context(), opt, 8<<20, m); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
 				t.Fatalf("corrupt %s: %v", prefix, err)
 			}

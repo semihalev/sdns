@@ -80,10 +80,11 @@ type RollingOptions struct {
 	// keys visits the unique candidate keys and may only be called during
 	// CheckOwner. Each key is read-only and valid until the visitor returns.
 	CheckOwner func(id string, keys func(visit func([]byte) error) error) error
-	// CheckBuild sees which owners have names, as OwnerMask bits, before
-	// BuildRolling writes any policy file. An error stops the build.
-	// With FirstSegment, it sees only FirstSegment.Owners, even on a rebuild.
-	CheckBuild func(owners uint64) error
+	// CheckBuild sees owners with names (OwnerMask bits) and the distinct
+	// name count before any policy file is written. An error stops the build.
+	// With FirstSegment it checks FirstSegment.Owners first, then all owners
+	// if a rebuild adds names from other owners.
+	CheckBuild func(owners uint64, names int) error
 }
 
 // RollingFirstSegment describes a store in which none of Owners has names yet.
@@ -662,20 +663,12 @@ func (r *Rolling) openBasePart(ctx context.Context, p rollingPartMeta, old *roll
 	}
 	run.part = namePage{id: p.id, count: p.count, data: data}
 	run.mapping = newRollingMapping(data)
-	digest, err := run.part.check(ctx, len(r.m.Owners))
+	digest, err := run.part.check(ctx, len(r.m.Owners), nil)
 	if err != nil {
 		return fmt.Errorf("rolling partition %s: %w", partName, err)
 	}
 	if digest != p.keyDigest {
 		return fmt.Errorf("%w: key digest mismatch for %s", errRolling, partName)
-	}
-	for j := range int(p.count) {
-		if j&1023 == 0 && ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		if run.part.mask(j) == 0 {
-			return errRolling
-		}
 	}
 	run.part.accelerate()
 	r.baseCount += int(p.count)
@@ -705,7 +698,6 @@ func (s *rollingSegmentMap) validate(ctx context.Context, count uint32, owners i
 		return errRolling
 	}
 	var last uint16
-	var cursor pageCursor
 	for i := range s.parts {
 		b, next := s.entry(i), s.entry(i+1)
 		id := le.Uint16(b)
@@ -720,17 +712,8 @@ func (s *rollingSegmentMap) validate(ctx context.Context, count uint32, owners i
 		}
 		last = id
 		run := s.run(i)
-		if _, err := run.part.check(ctx, owners); err != nil {
+		if _, err := run.part.check(ctx, owners, s); err != nil {
 			return err
-		}
-		for cursor.start(&run.part); !cursor.exhausted(); cursor.advance() {
-			if cursor.index&1023 == 0 && ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			h := xxhash.Sum64(cursor.code)
-			if !s.mayContain(uint32(h>>32), rollingFilterBits(h)) {
-				return errRolling
-			}
 		}
 	}
 	return nil
@@ -928,19 +911,18 @@ func (r *Rolling) OwnerMask(key []byte) uint64 {
 func (r *Rolling) Match(name []byte, accept func(offset int, wildcard bool, mask uint64) bool) bool {
 	var q queryCodes
 	if len(name) <= 96 {
-		var buf [512]byte
+		var buf [256]byte
 		q = newQueryCodes(name, buf[:])
 	} else {
-		var buf [2 * (maxCode + 5)]byte
+		var buf [maxCode + 5]byte
 		q = newQueryCodes(name, buf[:])
 	}
 	for {
-		suffix, exact, wild, ok := q.next()
-		if !ok {
+		off, exact := q.next()
+		if exact == nil {
 			return false
 		}
-		off := len(name) - len(suffix)
-		if accept(off, false, r.lookup(exact, false)) || off != 0 && accept(off, true, r.lookup(wild, true)) {
+		if accept(off, false, r.lookup(exact, false)) || off != 0 && accept(off, true, r.lookup(q.wildcard(), true)) {
 			return true
 		}
 	}

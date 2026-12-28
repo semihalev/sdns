@@ -220,10 +220,26 @@ func (b *BlockList) restoreCompactCheckpoint(manifest compactManifest) (err erro
 		defer trimRollingHeap(rollingHeapBytes())
 		defer func() {
 			if err != nil {
-				err = fmt.Errorf("migrate compact store v4 to v5 (requires temporary space alongside old store): %w", err)
+				err = fmt.Errorf("migrate compact store v4 to v5: %w", err)
 			}
 		}()
+		files, e := compactset.V4Files(c.refreshContext, c.dir, *manifest.Rolling)
+		if e != nil {
+			return e
+		}
+		// Preserve possible repair files if the old checkpoint is incomplete.
+		files[manifest.Journal] = true
+		for name := range files {
+			info, e := os.Lstat(filepath.Join(c.dir, name))
+			if e != nil {
+				return e
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%s is not a regular file", name)
+			}
+		}
 		c.manifest = manifest
+		c.durable = compactCheckpoint{manifest: manifest, files: files}
 		if err = c.cleanupCompactFiles(false); err != nil {
 			return err
 		}
@@ -233,7 +249,7 @@ func (b *BlockList) restoreCompactCheckpoint(manifest compactManifest) (err erro
 			return e
 		}
 		names, retained := manifest.Rolling.RecordCounts()
-		if err = c.checkRollingReplacement(stage, available, rollingInstallMemory(names, 0), names, retained); err != nil {
+		if err = c.checkRollingReplacement(stage, available, rollingInstallMemory(names), names, retained); err != nil {
 			return err
 		}
 		opt := compactset.RollingOptions{Dir: c.dir, Owners: manifest.Rolling.Owners}

@@ -488,11 +488,6 @@ func (c *compactManager) cleanupCompactFiles(closing bool) error {
 			}
 			continue
 		}
-		// A failed migration may leave new artifacts, but the v4 manifest
-		// and journal are still authoritative until the atomic switch.
-		if c.manifest.Rolling != nil && c.manifest.Rolling.Version == 4 && (compactset.IsV4Artifact(name) || strings.HasPrefix(name, compactJournalPrefix)) {
-			continue
-		}
 		prefix, _, isJournal := compactJournalGeneration(name)
 		retiredJournal := isJournal && (prefix != journalPrefix || name < journal)
 		owned := retiredJournal || compactset.IsArtifact(name) || !writingManifest && compactTempManifest(name)
@@ -692,7 +687,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	} else if previous != nil {
 		stage, message = "rebuild", "Compact blocklist rebuilt"
 	}
-	input := rollingInstallInput{manager: c, available: available}
 	ledger := rollingLedger(workspace)
 	fingerprint, err := b.compactLocalFingerprint(ledger)
 	if err != nil {
@@ -740,7 +734,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		}()
 	}
 	var feedErrors []error
-	var beforeFeed rollingInstallInput
 	var feedURI, feedID string
 	stored := func(id string) io.ReadCloser {
 		_, feed := c.manifest.RollingSourceMetadata[id]
@@ -748,7 +741,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			return io.NopCloser(strings.NewReader(""))
 		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
-			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
+			return emitRollingOwner(ctx, w, current, id, nil)
 		})
 	}
 	owners[compactRollingLocalOwner] = func() (io.ReadCloser, error) {
@@ -757,7 +750,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			return stored(compactRollingLocalOwner), nil
 		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
-			return b.emitRollingLocal(ctx, input.wrap(w), ledger, fingerprint)
+			return b.emitRollingLocal(ctx, w, ledger, fingerprint)
 		}), nil
 	}
 	for _, id := range [...]string{compactAPIAdd, compactAPIRemove} {
@@ -787,20 +780,28 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			}
 			zlog.Warn("Keeping stored compact blocklist feed", "error", err.Error())
 			feedErrors = append(feedErrors, err)
-			input = beforeFeed
 			metadata[id] = c.manifest.RollingSourceMetadata[id]
 			return stored(id)
 		}
 		if first && fingerprint == c.manifest.RollingLocalSHA {
 			_, retained := previous.RecordCounts()
 			opt.FirstSegment = &compactset.RollingFirstSegment{Base: current, Owners: compactFeedOwners, MaxKeys: firstSegmentLimit(retained)}
-			opt.CheckBuild = func(owners uint64) error {
-				if owners&compactFeedOwners == 0 {
-					return errRollingNoFeedNames
-				}
-				return nil
+		}
+	}
+	opt.CheckBuild = func(owners uint64, count int) error {
+		names, retained := uint64(count), uint64(0) //nolint:gosec // distinct name count is nonnegative
+		if segment := opt.FirstSegment; segment != nil {
+			if owners&compactFeedOwners == 0 {
+				return errRollingNoFeedNames
+			}
+			if count <= segment.MaxKeys {
+				// Overlap and folding can only reduce these upper bounds.
+				live, records := previous.RecordCounts()
+				retained = compactSizeAdd(records, names)
+				names = compactSizeAdd(live, names)
 			}
 		}
+		return c.checkRollingReplacement(stage+" publication", available, rollingInstallMemory(names), names, retained)
 	}
 	for _, uri := range uris {
 		id := compactSourceID(uri)
@@ -811,7 +812,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 				return stored(id), nil
 			}
 			feedID = ""
-			beforeFeed = input
 			body, transport, err := requestCompactSource(c.refreshContext, uri, next)
 			if err != nil {
 				return nil, compactFeedFailure{compactFeedError(uris, uri, err)}
@@ -824,7 +824,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			if current != nil {
 				feedURI, feedID = uri, id
 			}
-			return c.openRollingFeed(uris, uri, body, input.wrap), nil
+			return c.openRollingFeed(uris, uri, body), nil
 		}
 	}
 	m, err := compactset.BuildRolling(c.refreshContext, opt, int64(workspace), owners, previous) //nolint:gosec // workspace is capped at 1 GiB
@@ -832,10 +832,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		return errors.Join(append(feedErrors, b.publishRollingMetadata(metadata, fingerprint))...)
 	}
 	if err != nil {
-		return err
-	}
-	names, retained := m.RecordCounts()
-	if err := c.checkRollingReplacement(stage+" publication", available, rollingInstallMemory(names, input.bytes), names, retained); err != nil {
 		return err
 	}
 	open := func() (*compactset.Rolling, error) { return compactset.OpenRolling(c.refreshContext, opt, m) }
@@ -1068,7 +1064,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			opened := false
 			err = diff(id, func() compactKeyPipe {
 				opened = true
-				return c.openRollingFeed(b.cfg.BlockLists, uri, body, nil)
+				return c.openRollingFeed(b.cfg.BlockLists, uri, body)
 			}, func(change *compactset.RollingChange) error {
 				if change == nil || change.Removes <= change.Adds {
 					return nil
