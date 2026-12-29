@@ -214,6 +214,9 @@ func pagePeek(b []byte, pos int) uint32 {
 	return binary.BigEndian.Uint32(b[pos/8:]) << (pos & 7)
 }
 
+// A header field at its maximum is followed by the value itself: in seven
+// bits, or from 127 on in fifteen bits after seven ones. The prefix comes
+// before the tail.
 func pageExtend(b []byte, pos int) (int, int) {
 	v := pagePeek(b, pos)
 	if v>>25 != 127 {

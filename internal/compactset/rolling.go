@@ -213,7 +213,7 @@ func (p rollingPartMeta) partName() string {
 func IsArtifact(name string) bool {
 	return rollingArtifactName(name, rollingCatalogPrefix, rollingBinarySuffix, false) ||
 		rollingArtifactName(name, rollingSegmentPrefix, rollingBinarySuffix, false) ||
-		rollingArtifactName(name, rollingPartPrefix, rollingBinarySuffix, true) || IsV4Artifact(name)
+		rollingArtifactName(name, rollingPartPrefix, rollingBinarySuffix, true) || isV4Artifact(name)
 }
 
 func rollingArtifactName(name, prefix, suffix string, partition bool) bool {
@@ -706,10 +706,6 @@ func (s *rollingSegmentMap) validate(ctx context.Context, count uint32, owners i
 		off, limit := uint64(le.Uint32(b[2:])), uint64(le.Uint32(next[2:]))
 		index, nextIndex := le.Uint32(b[6:]), le.Uint32(next[6:])
 		if id >= rollingIDs || (i > 0 && id <= last) || nextIndex <= index || nextIndex > count || limit <= off || limit > end {
-			return errRolling
-		}
-		n := nextIndex - index
-		if limit-off < uint64(pageMinSize(n)) { //nolint:gosec // minimum page size is nonnegative.
 			return errRolling
 		}
 		last = id

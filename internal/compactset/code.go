@@ -106,6 +106,9 @@ func (r *codeRow) init(widths [nsyms]byte) {
 	}
 }
 
+// follow returns the context for the symbol after s: the last two symbols,
+// only the last one within the top-level domain, and always the same
+// context after a dot. gen_model.go must match.
 func (m *codeModel) follow(ctx, s int) int {
 	if s == dotSym {
 		return dotSym*nsyms + dotSym

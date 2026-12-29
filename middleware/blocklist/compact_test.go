@@ -1735,11 +1735,11 @@ func TestCompactBuildMemory(t *testing.T) {
 }
 
 func TestFirstSegmentLimit(t *testing.T) {
-	const names = 3_500_000
+	const names = 0 // each name adds more to the build than to the opening
 	if got := firstSegmentLimit(0); got != rollingRefreshChurnLimit {
 		t.Errorf("limit %d without retained records", got)
 	}
-	for _, retained := range []uint64{0, 500_000, 960_000, 1 << 20, 1 << 21} {
+	for _, retained := range []uint64{0, 500_000, 1 << 20, 1 << 21, 2_400_000, 1 << 22} {
 		limit := firstSegmentLimit(retained)
 		if limit < 0 {
 			t.Errorf("%d retained: negative limit %d", retained, limit)

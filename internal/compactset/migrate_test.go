@@ -46,7 +46,7 @@ func v4Fixture(t *testing.T, archive, damage string) (RollingOptions, RollingMan
 			if err := json.NewDecoder(r).Decode(&checkpoint); err != nil {
 				t.Fatal(err)
 			}
-		} else if IsV4Artifact(h.Name) {
+		} else if isV4Artifact(h.Name) {
 			data, err := io.ReadAll(r)
 			if err != nil {
 				t.Fatal(err)

@@ -24,8 +24,8 @@ const (
 	MaxV4Key = 65535
 )
 
-// IsV4Artifact identifies old files for cleanup after the manifest switch.
-func IsV4Artifact(name string) bool {
+// isV4Artifact identifies old files for cleanup after the manifest switch.
+func isV4Artifact(name string) bool {
 	return rollingArtifactName(name, v4Catalog, ".bin", false) ||
 		rollingArtifactName(name, v4SegmentPrefix, ".bin", false) ||
 		rollingArtifactName(name, v4Part, ".psn", true) ||
