@@ -198,7 +198,7 @@ func TestCompactFirstLoadRefusedForMemory(t *testing.T) {
 
 func TestCompactFirstLoadOverlappingFeeds(t *testing.T) {
 	b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, strings.Repeat("overlap.test\n", 10))
+		_, _ = io.WriteString(w, strings.Repeat("overlap.test\nlocal.test\n", 10))
 	}, "/one", "/two")
 	// Only local.test and overlap.test go into the store.
 	b.compact.admissionObserver.memory = func() (uint64, error) { return rollingInstallWorkspace + 2*8, nil }
