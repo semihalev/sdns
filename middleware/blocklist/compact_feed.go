@@ -65,12 +65,11 @@ func (b *BlockList) runCompactRefresh() {
 		// waiting longer would also delay the other feeds.
 		confirmation = compactConfirmationDelay(confirmation, pending && interval == 0)
 		switch {
-		case pending:
-			// A reduced feed needs a later pass to confirm it, and not one
-			// so soon that it reads the same half-written file.
-			wait = max(wait, time.Minute, confirmation)
 		case err == nil || feedSucceeded && !compactFeedBrokeOff(err):
-			retry = 0
+			// A confirmation still needs a download that may fail.
+			if !pending {
+				retry = 0
+			}
 		case retry > 0 && retry <= lastStartupRetry:
 			// At startup this server may not be listening as the system's
 			// resolver yet, or a connection may break. Retry early for those,
@@ -79,6 +78,11 @@ func (b *BlockList) runCompactRefresh() {
 				wait = retry
 			}
 			retry *= 2
+		}
+		if pending {
+			// A reduced feed needs a later pass to confirm it, and not one
+			// so soon that it reads the same half-written file.
+			wait = max(wait, time.Minute, confirmation)
 		}
 		if wait <= 0 {
 			return
@@ -399,7 +403,8 @@ func (b *compactFeedHTTPBody) Read(p []byte) (int, error) {
 		// buy at most 1600 extra seconds, never bank more than 30.
 		b.remaining = min(blocklistHTTPTimeout, b.remaining+time.Duration(n)*time.Second/(128<<10))
 	}
-	if err != nil && err != io.EOF {
+	// Text wrongly labelled as gzip is no better on a second download.
+	if err != nil && err != io.EOF && !errors.Is(err, gzip.ErrHeader) {
 		err = compactFeedInterrupted{err}
 	}
 	return n, err
@@ -475,11 +480,12 @@ rows:
 		if len(line) == 0 {
 			continue
 		}
+		// Adblock headers and comments hold words, not names to block.
+		if line[0] == '!' || line[0] == '[' || !local && line[0] == '<' {
+			skipped++
+			continue
+		}
 		if !local {
-			if line[0] == '[' || line[0] == '<' {
-				skipped++
-				continue
-			}
 			if !rollingIPAddress(line) {
 				if done, err := writeRollingPlainName(out, line); err != nil {
 					return skipped, err
@@ -671,7 +677,7 @@ func walkCompactFeedLocal(ctx context.Context, dir, state string, l *compactFeed
 	walk = func(path string, info os.FileInfo) error {
 		if !info.IsDir() {
 			// Left by an interrupted download or save in map mode.
-			if unfinishedFile.MatchString(filepath.Base(path)) {
+			if unfinishedList(root, path, info) {
 				return nil
 			}
 			target := path

@@ -75,9 +75,10 @@ current local rules. A rule in more than one source stays in the index until
 its last owner drops it.
 The compact index accepts names up to 1,024 bytes including the final dot,
 which covers escaped DNS names. Malformed rows are skipped in remote feeds
-and local files. In a local file, a longer name is skipped without dropping
-the other names in its row. A remote response with malformed rows and no
-usable rules is rejected.
+and local files, as are Adblock comments and rows longer than 64 KiB. In a
+shorter row of a local file, a name that is too long is skipped without
+dropping the others. A remote response with malformed rows and no usable
+rules is rejected.
 Old copies saved by the map backend count as local rules too. Check for them
 before switching, or they can keep blocking entries that the remote feed has
 removed.

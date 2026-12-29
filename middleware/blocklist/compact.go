@@ -67,7 +67,7 @@ type compactManager struct {
 	tombstones         int
 	length             int
 	refreshContext     context.Context
-	feedSucceeded      bool                              // under mu; a feed request has succeeded since startup
+	feedSucceeded      bool                              // under mu; a feed answered in the latest remote pass
 	pendingFeedShrinks map[string]compactFeedFingerprint // under mu; feeds held back in this pass
 	priorFeedShrinks   map[string]compactFeedFingerprint // read-only snapshot of the previous pass
 	cancelRefresh      context.CancelFunc

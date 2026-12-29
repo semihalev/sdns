@@ -74,8 +74,13 @@ var (
 const maxBlocklistBytes = 200 << 20
 
 // unfinishedFile matches the names used while downloading or saving a list.
-// A file still carrying one at startup may be cut off, even inside a name.
-var unfinishedFile = regexp.MustCompile(`\.[0-9]+\.tmp$|^local\.tmp\.[0-9]+$`)
+var unfinishedFile = regexp.MustCompile(`-[0-9a-f]{12}\.[0-9]+\.tmp$|^local\.tmp\.[0-9]+$`)
+
+// unfinishedList reports a file sdns was still writing in the list directory
+// when it stopped. Its contents may be cut off, even inside a name.
+func unfinishedList(root, path string, info os.FileInfo) bool {
+	return info.Mode().IsRegular() && filepath.Dir(path) == filepath.Clean(root) && unfinishedFile.MatchString(info.Name())
+}
 
 // loadInitial applies configured whitelist/blocklist entries and
 // reads any existing local blocklist files. Runs synchronously
@@ -266,7 +271,7 @@ func (b *BlockList) readBlocklists(startup bool) error {
 			return nil
 		}
 		if !f.IsDir() {
-			if startup && unfinishedFile.MatchString(f.Name()) {
+			if startup && unfinishedList(b.cfg.BlockListDir, path, f) {
 				zlog.Warn("Discarding unfinished blocklist file", "path", path)
 				_ = os.Remove(path) //nolint:gosec // G122 - trusted local temp files, not user-controlled symlinks
 				return nil

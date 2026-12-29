@@ -867,6 +867,7 @@ func (b *BlockList) refreshRolling(refreshRemote bool) error {
 	var uris []string
 	if refreshRemote {
 		uris = b.cfg.BlockLists
+		c.feedSucceeded = false
 		// A delta and its fallback rebuild belong to the same pass. Neither
 		// may confirm a candidate first seen by the other.
 		c.priorFeedShrinks = c.pendingFeedShrinks
