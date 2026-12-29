@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -158,7 +159,7 @@ func (c *compactManager) openRollingFeed(uris []string, uri string, body *compac
 		skipped, err := c.emitRollingResponse(w, body)
 		err = errors.Join(err, body.Close())
 		if skipped != 0 && err == nil {
-			zlog.Warn("Skipped malformed compact blocklist rows", "feed_id", compactSourceID(uri), "rows", skipped)
+			zlog.Warn("Skipped unusable compact blocklist rows", "feed_id", compactSourceID(uri), "rows", skipped)
 		}
 		if err != nil {
 			err = compactFeedFailure{compactFeedError(uris, uri, err)}
@@ -535,7 +536,7 @@ rows:
 		usable = true
 	}
 	if !local && !usable && skipped != 0 {
-		return skipped, fmt.Errorf("feed has no usable rules (%d malformed rows)", skipped)
+		return skipped, fmt.Errorf("feed has no usable rules (%d skipped rows)", skipped)
 	}
 	return skipped, nil
 }
@@ -631,13 +632,13 @@ func writeRollingPlainName(out *bufio.Writer, field []byte) (bool, error) {
 const compactLocalEmitBuffer = 64 << 10 // covered by compactStreamMemory
 
 func (b *BlockList) emitRollingLocal(ctx context.Context, out io.Writer, ledger *compactFeedLedger, fingerprint string) error {
-	h := sha256.New()
+	h := newCompactLocalHash()
 	writer := bufio.NewWriterSize(out, compactLocalEmitBuffer)
 	err := walkCompactFeedLocal(ctx, b.cfg.BlockListDir, b.compact.dir, ledger, func(path string, f *os.File, info os.FileInfo) error {
 		frameCompactLocalFile(h, path, info.Size())
 		skipped, err := scanRollingHosts(compactFeedReader{r: io.TeeReader(f, h), ctx: ctx}, writer, true)
 		if skipped != 0 && err == nil {
-			zlog.Warn("Skipped malformed compact blocklist rows", "path", path, "rows", skipped)
+			zlog.Warn("Skipped unusable compact blocklist rows", "path", path, "rows", skipped)
 		}
 		return err
 	})
@@ -695,7 +696,7 @@ func walkCompactFeedLocal(ctx context.Context, dir, state string, l *compactFeed
 			if !info.Mode().IsRegular() {
 				return nil
 			}
-			// Keep the logical path in the fingerprint as in earlier checkpoints.
+			// Keep the logical path in the fingerprint.
 			logical := path
 			if root != dir {
 				logical = filepath.Join(dir, path[len(rootPrefix):])
@@ -780,7 +781,7 @@ func compactFeedLocalNames(ctx context.Context, path string, l *compactFeedLedge
 
 func (b *BlockList) compactLocalFingerprint(l *compactFeedLedger) (string, error) {
 	ctx := b.compact.refreshContext
-	h := sha256.New()
+	h := newCompactLocalHash()
 	var buf [32 << 10]byte
 	err := walkCompactFeedLocal(ctx, b.cfg.BlockListDir, b.compact.dir, l, func(path string, f *os.File, info os.FileInfo) error {
 		frameCompactLocalFile(h, path, info.Size())
@@ -793,6 +794,14 @@ func (b *BlockList) compactLocalFingerprint(l *compactFeedLedger) (string, error
 		return "", err
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// newCompactLocalHash starts with a version. Change it when scanRollingHosts
+// starts to read local rows differently, so that unchanged files are read again.
+func newCompactLocalHash() hash.Hash {
+	h := sha256.New()
+	h.Write([]byte("rows 2:"))
+	return h
 }
 
 func frameCompactLocalFile(h io.Writer, path string, size int64) {

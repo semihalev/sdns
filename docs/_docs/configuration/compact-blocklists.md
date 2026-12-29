@@ -79,9 +79,9 @@ and local files, as are Adblock comments and rows longer than 64 KiB. In a
 shorter row of a local file, a name that is too long is skipped without
 dropping the others. A remote response with malformed rows and no usable
 rules is rejected.
-Old copies saved by the map backend count as local rules too. Check for them
-before switching, or they can keep blocking entries that the remote feed has
-removed.
+Old copies saved by the map backend count as local rules too, but its
+unfinished `*.tmp` downloads do not. Check for old copies before switching, or
+they can keep blocking entries that the remote feed has removed.
 
 First install serves local and configured rules while remote feeds are
 downloaded in the background. On later starts sdns opens the checkpoint

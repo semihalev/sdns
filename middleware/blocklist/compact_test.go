@@ -1413,6 +1413,20 @@ func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
 		if !c.contains([]byte("added.example.")) || c.contains([]byte("removed.example.")) || !c.contains([]byte("pending.example.")) || c.contains([]byte("high.example.")) || !c.contains([]byte("z1.example.")) {
 			t.Fatalf("pass %d: lost API edits or cached rules", pass)
 		}
+		if pass == 2 {
+			// The converted store was built from an empty list directory, but
+			// by a version that read rows differently.
+			b.cfg = compactConfig(t)
+			if e = os.Mkdir(b.cfg.BlockListDir, 0o700); e != nil {
+				t.Fatal(e)
+			}
+			if e = b.refreshCompact(false); e != nil {
+				t.Fatal(e)
+			}
+			if c.contains([]byte("local.example.")) {
+				t.Fatal("unchanged local files were not read again after the upgrade")
+			}
+		}
 		if e = c.cleanupCompactFiles(false); e != nil {
 			t.Fatal(e)
 		}
@@ -3099,7 +3113,7 @@ func TestCompactRelativeAliasFingerprint(t *testing.T) {
 	}
 	cfg.BlockListDir = "alias"
 	got := compactFixture(t, cfg).compact.manifest.RollingLocalSHA
-	want := fmt.Sprintf("%x", sha256.Sum256([]byte("11:alias/hosts:11:"+body)))
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte("rows 2:11:alias/hosts:11:"+body)))
 	if got != want {
 		t.Fatalf("relative alias fingerprint = %q; want %q", got, want)
 	}
