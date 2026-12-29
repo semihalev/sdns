@@ -69,11 +69,11 @@ func (b *BlockList) runCompactRefresh() {
 			// A reduced feed needs a later pass to confirm it, and not one
 			// so soon that it reads the same half-written file.
 			wait = max(wait, time.Minute, confirmation)
-		case err == nil || feedSucceeded:
+		case err == nil || feedSucceeded && !compactFeedBrokeOff(err):
 			retry = 0
 		case retry > 0 && retry <= lastStartupRetry:
 			// At startup this server may not be listening as the system's
-			// resolver yet. Retry early while no feed request has succeeded,
+			// resolver yet, or a connection may break. Retry early for those,
 			// without making it a steady-state poll.
 			if wait <= 0 || retry < wait {
 				wait = retry
@@ -136,6 +136,17 @@ func onlyCompactFeedFailures(err error) bool {
 	default:
 		return false
 	}
+}
+
+// compactFeedInterrupted marks a response whose body could not be read to its end.
+type compactFeedInterrupted struct{ error }
+
+func (e compactFeedInterrupted) Unwrap() error { return e.error }
+
+// Another download can only help if nothing but the feeds failed.
+func compactFeedBrokeOff(err error) bool {
+	var interrupted compactFeedInterrupted
+	return onlyCompactFeedFailures(err) && errors.As(err, &interrupted)
 }
 
 func (c *compactManager) openRollingFeed(uris []string, uri string, body *compactFeedHTTPBody) compactKeyPipe {
@@ -387,6 +398,9 @@ func (b *compactFeedHTTPBody) Read(p []byte) (int, error) {
 		// Earn a second per 128 KiB decoded. Even a 200 MiB list can
 		// buy at most 1600 extra seconds, never bank more than 30.
 		b.remaining = min(blocklistHTTPTimeout, b.remaining+time.Duration(n)*time.Second/(128<<10))
+	}
+	if err != nil && err != io.EOF {
+		err = compactFeedInterrupted{err}
 	}
 	return n, err
 }
@@ -656,6 +670,10 @@ func walkCompactFeedLocal(ctx context.Context, dir, state string, l *compactFeed
 	var walk func(string, os.FileInfo) error
 	walk = func(path string, info os.FileInfo) error {
 		if !info.IsDir() {
+			// Left by an interrupted download or save in map mode.
+			if unfinishedFile.MatchString(filepath.Base(path)) {
+				return nil
+			}
 			target := path
 			if info.Mode()&os.ModeSymlink != 0 {
 				var err error

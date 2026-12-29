@@ -62,7 +62,7 @@ func Test_UpdateBlocklists(t *testing.T) {
 		t.Fatalf("the failing list was requested %d times, want once", got)
 	}
 
-	if err := b.readBlocklists(); err != nil {
+	if err := b.readBlocklists(false); err != nil {
 		t.Fatalf("read blocklists: %v", err)
 	}
 

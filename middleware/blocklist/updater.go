@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,10 @@ var (
 // stopping a runaway or hostile remote from filling disk.
 const maxBlocklistBytes = 200 << 20
 
+// unfinishedFile matches the names used while downloading or saving a list.
+// A file still carrying one at startup may be cut off, even inside a name.
+var unfinishedFile = regexp.MustCompile(`\.[0-9]+\.tmp$|^local\.tmp\.[0-9]+$`)
+
 // loadInitial applies configured whitelist/blocklist entries and
 // reads any existing local blocklist files. Runs synchronously
 // from New so filtering is active before the first query.
@@ -92,7 +97,7 @@ func (b *BlockList) loadInitial() {
 	}
 
 	if _, err := os.Stat(b.cfg.BlockListDir); err == nil {
-		if err := b.readBlocklists(); err != nil {
+		if err := b.readBlocklists(true); err != nil {
 			zlog.Warn("Read local blocklists failed", "dir", b.cfg.BlockListDir, "error", err.Error())
 		}
 	}
@@ -113,7 +118,7 @@ func (b *BlockList) refreshRemote() {
 
 	b.fetchBlocklist()
 
-	if err := b.readBlocklists(); err != nil {
+	if err := b.readBlocklists(false); err != nil {
 		zlog.Error("Read blocklists after refresh failed", "dir", b.cfg.BlockListDir, "error", err.Error())
 	}
 }
@@ -240,7 +245,7 @@ func (b *BlockList) fetchBlocklist() {
 	wg.Wait()
 }
 
-func (b *BlockList) readBlocklists() error {
+func (b *BlockList) readBlocklists(startup bool) error {
 	zlog.Info("Loading blocked domains...", "path", b.cfg.BlockListDir)
 
 	if _, err := os.Stat(b.cfg.BlockListDir); os.IsNotExist(err) {
@@ -261,6 +266,11 @@ func (b *BlockList) readBlocklists() error {
 			return nil
 		}
 		if !f.IsDir() {
+			if startup && unfinishedFile.MatchString(f.Name()) {
+				zlog.Warn("Discarding unfinished blocklist file", "path", path)
+				_ = os.Remove(path) //nolint:gosec // G122 - trusted local temp files, not user-controlled symlinks
+				return nil
+			}
 			file, err := os.Open(path) //nolint:gosec // G304 - path from walk, not user input
 			if err != nil {
 				return fmt.Errorf("error opening file: %w", err)

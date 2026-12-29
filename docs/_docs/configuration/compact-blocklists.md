@@ -33,7 +33,7 @@ blocklist_compact = true
 |---|---|---|
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
-| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A startup pass in which no feed answers is retried a few times over about a minute. There is no periodic pass without remote URLs. |
+| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A startup pass in which no feed answers or a download breaks off is retried a few times over about a minute. There is no periodic pass without remote URLs. |
 | `blocklist_checkpoint_window` | `"24h"` when enabled | sdns starts saving the first downloaded names right away. This delay applies to later changes. Set `"0s"` for no delay. |
 | `blocklist_build_memory` | `"auto"` | RAM for sorted names during a build. `"auto"` uses up to 64 MiB. Set `"0"` to use temporary files or choose a whole number from `"1MiB"` to `"1024MiB"`. |
 

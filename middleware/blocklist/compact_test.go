@@ -1672,6 +1672,79 @@ func TestCompactColdStartDoesNotRetryPartialFeedFailure(t *testing.T) {
 	}
 }
 
+func TestCompactColdStartRetriesBrokenDownload(t *testing.T) {
+	var broken, healthy atomic.Int32
+	b := newCompactFirstLoad(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/healthy":
+			healthy.Add(1)
+			_, _ = io.WriteString(w, "healthy.test\n")
+		case broken.Add(1) == 1:
+			truncatedCompactFeed("cut.test\n")(w, r)
+		default:
+			_, _ = io.WriteString(w, "whole.test\n")
+		}
+	}, "/broken", "/healthy")
+	c := b.compact
+	c.workersDone = make(chan struct{})
+	go func() {
+		defer close(c.workersDone)
+		b.runCompactRefresh()
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	awaitCompactTest(t, ctx, c.workersDone, "startup refresh exit")
+	rollingExpect(t, b, true, "whole.test", "healthy.test")
+	rollingExpect(t, b, false, "cut.test")
+	if bad, good := broken.Load(), healthy.Load(); bad != 2 || good != 2 {
+		t.Errorf("feed requests: broken = %d, healthy = %d; want two each", bad, good)
+	}
+}
+
+func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
+	for _, compact := range []bool{true, false} {
+		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
+			cfg := compactConfig(t)
+			writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+			if err := os.WriteFile(filepath.Join(cfg.BlockListDir, "local.tmp.123"), []byte("save.test"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			release, fetched := make(chan struct{}), make(chan struct{})
+			feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "shop.test") // the start of shop.test.bad
+				_ = http.NewResponseController(w).Flush()
+				<-release
+			}))
+			defer feed.Close()
+			go func() {
+				defer close(fetched)
+				(&BlockList{cfg: &config.Config{BlockListDir: cfg.BlockListDir, BlockLists: []string{feed.URL}}}).fetchBlocklist()
+			}()
+			defer func() { close(release); <-fetched }()
+			// Start again from the files of a process that stopped mid-download.
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+				files, err := filepath.Glob(filepath.Join(cfg.BlockListDir, "*.tmp"))
+				if err != nil || time.Now().After(deadline) {
+					t.Fatalf("no unfinished download appeared: %v", err)
+				}
+				if len(files) == 1 {
+					if info, err := os.Stat(files[0]); err == nil && info.Size() != 0 {
+						break
+					}
+				}
+			}
+			b := &BlockList{cfg: cfg, m: map[string]bool{}, wild: map[string]bool{}, w: map[string]bool{}}
+			if compact {
+				b = compactFixture(t, cfg)
+			} else {
+				b.loadInitial()
+			}
+			rollingExpect(t, b, true, "local.test")
+			rollingExpect(t, b, false, "shop.test", "save.test")
+		})
+	}
+}
+
 func largeCompactFeed(names int) string {
 	var feed strings.Builder
 	for i := range names {
@@ -2043,13 +2116,14 @@ func TestCompactFirstLoadRefusedForDiskSpace(t *testing.T) {
 			b.compact.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
 				return compactAdmissionDisk{available: tc.available, capacity: capacity, block: 4096}, nil
 			}
-			if err := b.refreshCompact(true); err == nil || !strings.Contains(err.Error(), tc.want) {
+			err := b.refreshCompact(true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("refresh error = %v, want %q", err, tc.want)
 			}
 			if b.compact.manifest.Rolling != before {
 				t.Error("refused first load replaced the policy")
 			}
-			if !b.compact.feedSucceeded {
+			if !b.compact.feedSucceeded || compactFeedBrokeOff(err) {
 				t.Error("startup would download the feed again")
 			}
 			rollingExpect(t, b, true, "local.test", "configured.test", "api.test")
