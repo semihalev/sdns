@@ -156,9 +156,6 @@ func (m *rollingPartMerge) reset() {
 
 func (m *rollingPartMerge) add(run rollingRun, source int) {
 	i := len(m.heap)
-	if i == len(m.cursors) {
-		m.cursors = append(m.cursors, rollingPartCursor{})
-	}
 	c := &m.cursors[i]
 	c.rewind(run)
 	c.source = source
@@ -248,6 +245,10 @@ func (m *rollingPartMerge) next() *rollingPartCursor {
 
 func (r *Rolling) mergePart(m *rollingPartMerge, p rollingLookup) {
 	m.reset()
+	// A cursor points into itself, so make room for all before filling any.
+	if n := int(p.end - p.start); n > len(m.cursors) {
+		m.cursors = make([]rollingPartCursor, n)
+	}
 	for _, o := range r.overlay[p.start:p.end] {
 		m.add(r.segments[o.segment].run(int(o.run)), int(o.segment)+1)
 	}

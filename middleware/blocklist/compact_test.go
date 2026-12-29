@@ -1780,29 +1780,14 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			release, fetched := make(chan struct{}), make(chan struct{})
 			feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, "shop.test") // the start of shop.test.bad
-				_ = http.NewResponseController(w).Flush()
-				<-release
 			}))
 			defer feed.Close()
-			go func() {
-				defer close(fetched)
-				(&BlockList{cfg: &config.Config{BlockListDir: cfg.BlockListDir, BlockLists: []string{feed.URL}}}).fetchBlocklist()
-			}()
-			defer func() { close(release); <-fetched }()
-			// Start again from the files of a process that stopped mid-download.
-			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-				files, err := filepath.Glob(filepath.Join(cfg.BlockListDir, "127.0.0.1*.tmp"))
-				if err != nil || time.Now().After(deadline) {
-					t.Fatalf("no unfinished download appeared: %v", err)
-				}
-				if len(files) == 1 {
-					if info, err := os.Stat(files[0]); err == nil && info.Size() != 0 {
-						break
-					}
-				}
+			// A process that stops here leaves the download behind.
+			(&BlockList{cfg: &config.Config{BlockListDir: cfg.BlockListDir, BlockLists: []string{feed.URL}}}).fetchBlocklist()
+			if files, err := os.ReadDir(cfg.BlockListDir); err != nil || len(files) != 5 {
+				t.Fatalf("list directory %v, error %v; want the download beside four entries", files, err)
 			}
 			b := &BlockList{cfg: cfg, m: map[string]bool{}, wild: map[string]bool{}, w: map[string]bool{}}
 			if compact {

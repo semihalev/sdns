@@ -800,6 +800,8 @@ func (w *pageWriter) add(code []byte, mask uint64) error {
 		return err
 	}
 	s := &w.keys
+	// Beside the code there must be room for a started byte, the extended
+	// header, and pagePut's four-byte writes.
 	if len(s.buf)-s.n < len(code)+24 {
 		last := s.buf[s.n]
 		if err := s.flush(); err != nil {
