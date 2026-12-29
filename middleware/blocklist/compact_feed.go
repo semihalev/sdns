@@ -86,6 +86,9 @@ func (b *BlockList) runCompactRefresh() {
 			wait = max(wait, time.Minute, confirmation)
 		}
 		if wait <= 0 {
+			if err != nil {
+				zlog.Warn("Compact blocklist refresh stopped until restart", "blocklist_refresh_interval", "0s")
+			}
 			return
 		}
 		timer.Reset(wait)

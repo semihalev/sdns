@@ -73,8 +73,9 @@ var (
 // stopping a runaway or hostile remote from filling disk.
 const maxBlocklistBytes = 200 << 20
 
-// unfinishedFile matches the names used while downloading or saving a list.
-var unfinishedFile = regexp.MustCompile(`-[0-9a-f]{12}\.[0-9]+\.tmp$|^local\.tmp\.[0-9]+$`)
+// unfinishedFile matches the names used while downloading (fileNameForHost)
+// or saving a list.
+var unfinishedFile = regexp.MustCompile(`^[0-9A-Za-z._-]{0,48}-[0-9a-f]{12}\.[0-9]+\.tmp$|^local\.tmp\.[0-9]+$`)
 
 // unfinishedList reports a file sdns was still writing in the list directory
 // when it stopped. Its contents may be cut off, even inside a name.

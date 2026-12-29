@@ -1765,6 +1765,101 @@ func TestCompactRefreshSchedule(t *testing.T) {
 	}
 }
 
+func TestCompactChangingShrinkKeepsInterval(t *testing.T) {
+	cfg := compactConfig(t)
+	cfg.BlockLists = []string{"https://feed.test/list"}
+	cfg.BlocklistRefreshInterval.Duration = time.Minute
+	defer func(client *http.Client) { compactHTTPClient = client }(compactHTTPClient)
+	synctest.Test(t, func(t *testing.T) {
+		replies := []string{"a.test\nb.test\nc.test\n", "a.test\n", "b.test\n", "b.test\n"}
+		compactHTTPClient = &http.Client{Transport: compactFeedTransport(func(r *http.Request) (*http.Response, error) {
+			body := replies[0]
+			replies = replies[1:]
+			return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{}, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		b := reopenCompactFixture(t, compactFixture(t, cfg))
+		// A second, different shrink should not delay the third pass.
+		time.AfterFunc(130*time.Second, b.compact.cancelRefresh)
+		b.runCompactRefresh()
+		rollingExpect(t, b, true, "b.test")
+		rollingExpect(t, b, false, "a.test", "c.test")
+	})
+}
+
+type compactTrackedBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *compactTrackedBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestCompactGzipFeedWithSkippedRow(t *testing.T) {
+	const secret = "private-token"
+	cfg := compactConfig(t)
+	cfg.BlockLists = []string{"https://feed.test/list?token=" + secret}
+	var logs bytes.Buffer
+	logger := zlog.NewStructured()
+	logger.SetWriter(&logs)
+	logger.SetLevel(zlog.LevelWarn)
+	defer zlog.SetDefault(zlog.Default())
+	zlog.SetDefault(logger)
+
+	var data bytes.Buffer
+	z := gzip.NewWriter(&data)
+	_, _ = io.WriteString(z, "! comment\nkept.test\n")
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body := &compactTrackedBody{Reader: &data}
+	defer func(client *http.Client) { compactHTTPClient = client }(compactHTTPClient)
+	compactHTTPClient = &http.Client{Transport: compactFeedTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{"Content-Encoding": {"GZip"}}, ContentLength: int64(data.Len()), Body: body}, nil
+	})}
+	b := compactFixture(t, cfg)
+	rollingExpect(t, b, true, "kept.test")
+	if !body.closed {
+		t.Error("feed response still open")
+	}
+	if got := logs.String(); strings.Contains(got, secret) || !strings.Contains(got, compactSourceID(cfg.BlockLists[0])) {
+		t.Errorf("warning must name the feed's ID, not its URL: %s", got)
+	}
+}
+
+func TestCompactParallelLocalReplacement(t *testing.T) {
+	old := runtime.GOMAXPROCS(3) // two diff workers
+	defer runtime.GOMAXPROCS(old)
+	cfg := compactConfig(t)
+	writeCompactLocal(t, cfg.BlockListDir, "old.example.com\nold.example.org\n")
+	b := compactFixture(t, cfg)
+	writeCompactLocal(t, cfg.BlockListDir, "a.example.com\nz.example.com\na.example.org\nz.example.org\n")
+	if err := b.refreshRolling(false); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, b, false, "old.example.com", "old.example.org")
+	rollingExpect(t, b, true, "a.example.com", "z.example.com", "a.example.org", "z.example.org")
+}
+
+func TestCompactDiffInTightWorkspace(t *testing.T) {
+	b := compactFixture(t, compactConfig(t))
+	// Key 17 needs both a larger byte buffer and more spans. Neither
+	// allocation can take all the remaining space.
+	suffix := strings.Repeat("a", 16) + ".example.\n"
+	body := strings.Repeat("a."+suffix+"b."+suffix, 9)
+	change, err := b.compact.base.BeginRefresh(800, nil).Diff(t.Context(), compactRollingLocalOwner, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := change.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if change.Adds != 2 {
+		t.Fatalf("got %d additions, want 2", change.Adds)
+	}
+}
+
 func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 	for _, compact := range []bool{true, false} {
 		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
@@ -1774,7 +1869,8 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 				t.Fatal(err)
 			}
 			for name, rule := range map[string]string{
-				"local.tmp.123": "save.test", "mine.1.tmp": "mine.test", "sub/list-0123456789ab.1.tmp": "sub.test",
+				"local.tmp.123": "save.test", "mine.1.tmp": "mine.test", "my list-0123456789ab.1.tmp": "spaced.test",
+				"sub/list-0123456789ab.1.tmp": "sub.test",
 			} {
 				if err := os.WriteFile(filepath.Join(cfg.BlockListDir, name), []byte(rule), 0o600); err != nil {
 					t.Fatal(err)
@@ -1786,8 +1882,8 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 			defer feed.Close()
 			// A process that stops here leaves the download behind.
 			(&BlockList{cfg: &config.Config{BlockListDir: cfg.BlockListDir, BlockLists: []string{feed.URL}}}).fetchBlocklist()
-			if files, err := os.ReadDir(cfg.BlockListDir); err != nil || len(files) != 5 {
-				t.Fatalf("list directory %v, error %v; want the download beside four entries", files, err)
+			if files, err := os.ReadDir(cfg.BlockListDir); err != nil || len(files) != 6 {
+				t.Fatalf("list directory %v, error %v; want the download beside five entries", files, err)
 			}
 			b := &BlockList{cfg: cfg, m: map[string]bool{}, wild: map[string]bool{}, w: map[string]bool{}}
 			if compact {
@@ -1795,7 +1891,7 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 			} else {
 				b.loadInitial()
 			}
-			rollingExpect(t, b, true, "local.test", "mine.test", "sub.test")
+			rollingExpect(t, b, true, "local.test", "mine.test", "spaced.test", "sub.test")
 			rollingExpect(t, b, false, "shop.test", "save.test")
 		})
 	}

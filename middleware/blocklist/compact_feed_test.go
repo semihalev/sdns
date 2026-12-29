@@ -227,6 +227,38 @@ func TestCompactFeedProgress(t *testing.T) {
 	}
 }
 
+func TestCompactFeedSteadyDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		defer r.Close()
+		go func() {
+			defer w.Close()
+			buf := make([]byte, 128<<10)
+			for range 65 {
+				time.Sleep(time.Second)
+				if _, err := w.Write(buf); err != nil {
+					return
+				}
+			}
+		}()
+		client := &http.Client{Transport: compactFeedTransport(func(r2 *http.Request) (*http.Response, error) {
+			return &http.Response{Request: r2, StatusCode: http.StatusOK, Body: r}, nil
+		})}
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://feed.test/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, body, err := doCompactFeedRequest(client, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer body.Close()
+		if _, err := io.Copy(io.Discard, body); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestCompactConfirmationDelay(t *testing.T) {
 	var delay time.Duration
 	for _, minutes := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60, 0, 1} {
