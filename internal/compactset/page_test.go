@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
@@ -116,6 +117,7 @@ func TestPage(t *testing.T) {
 		comparePage(t, records)
 	}
 	comparePage(t, map[string]uint64{"\xff": 1})
+	comparePage(t, map[string]uint64{strings.Repeat("a", 256): 1}) // first size that needs two length bytes
 	long := make([]byte, maxCode)
 	records := map[string]uint64{string([]byte{0, 1}): 1 << 63}
 	for i := uint32(1); i < 200; i++ {

@@ -80,11 +80,13 @@ type RollingOptions struct {
 	// keys visits the unique candidate keys and may only be called during
 	// CheckOwner. Each key is read-only and valid until the visitor returns.
 	CheckOwner func(id string, keys func(visit func([]byte) error) error) error
-	// CheckBuild sees owners with names (OwnerMask bits) and the distinct
-	// name count before any policy file is written. An error stops the build.
-	// With FirstSegment it checks FirstSegment.Owners first, then all owners
-	// if a rebuild adds names from other owners.
-	CheckBuild func(owners uint64, names int) error
+	// CheckBuild sees owners with names (OwnerMask bits), the distinct name
+	// count, and how many of those names the build adds, before any policy
+	// file is written. An error stops the build.
+	// With FirstSegment it checks FirstSegment.Owners first, where names live
+	// in Base are not added. It checks all owners again if a rebuild brings in
+	// names from others; a full build adds every name.
+	CheckBuild func(owners uint64, names, added int) error
 }
 
 // RollingFirstSegment describes a store in which none of Owners has names yet.

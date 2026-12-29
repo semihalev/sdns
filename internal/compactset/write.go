@@ -22,12 +22,11 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
-func rollingLayouts(read func(func([]byte, uint64) error) error, base *Rolling) ([]pageLayout, int, error) {
-	var out []pageLayout
+// rollingLayouts also counts the names read and those of them not live in base.
+func rollingLayouts(read func(func([]byte, uint64) error) error, base *Rolling) (out []pageLayout, n, added int, err error) {
 	var measure pageMeasure
 	var id uint16
-	var n int
-	err := read(func(key []byte, mask uint64) error {
+	err = read(func(key []byte, mask uint64) error {
 		if n == math.MaxInt {
 			return errRolling
 		}
@@ -39,17 +38,21 @@ func rollingLayouts(read func(func([]byte, uint64) error) error, base *Rolling) 
 			measure.reset(id)
 		}
 		n++
+		var before uint64
+		if base != nil {
+			before = base.codeMask(key)
+		}
+		if before == 0 {
+			added++
+		}
 		// Segment inputs are changes. Measure the replacement palette, not the
 		// changed bits: different previous masks may produce different results.
-		if base != nil {
-			mask ^= base.codeMask(key)
-		}
-		return measure.add(key, mask)
+		return measure.add(key, mask^before)
 	})
 	if n != 0 {
 		out = append(out, measure.layout())
 	}
-	return out, n, err
+	return out, n, added, err
 }
 
 type rollingBaseWriter struct {
@@ -353,9 +356,9 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		base = first.Base
 	}
 	measure := func(base *Rolling) ([]pageLayout, int, error) {
-		layouts, count, err := rollingLayouts(read, base)
+		layouts, count, added, err := rollingLayouts(read, base)
 		if err == nil && opt.CheckBuild != nil {
-			err = opt.CheckBuild(named, count)
+			err = opt.CheckBuild(named, count, added)
 		}
 		return layouts, count, err
 	}
@@ -629,7 +632,7 @@ func (f *RollingRefresh) apply(ctx context.Context, changes []*RollingChange, sy
 			return it, 1 << c.owner, err
 		}, visit)
 	}
-	layouts, n, err := rollingLayouts(read, r)
+	layouts, n, _, err := rollingLayouts(read, r)
 	if err != nil {
 		return m, err
 	}

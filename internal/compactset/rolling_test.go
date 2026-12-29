@@ -148,11 +148,11 @@ func TestRollingFirstRunStorage(t *testing.T) {
 			}
 			rejected := errors.New("reject build")
 			checks := 0
-			opt.CheckBuild = func(named uint64, names int) error {
+			opt.CheckBuild = func(named uint64, names, added int) error {
 				checks++
 				if checks == 2 {
-					if named != 7 || names != 5 {
-						t.Errorf("rebuild owners %b, names %d; want 111, 5", named, names)
+					if named != 7 || names != 5 || added != 5 {
+						t.Errorf("rebuild owners %b, names %d, added %d; want 111, 5, 5", named, names, added)
 					}
 					return nil
 				}
@@ -900,6 +900,33 @@ func TestRollingRejectsIncorrectManifestCount(t *testing.T) {
 				t.Fatalf("opening bad checkpoint = %v, want count mismatch", err)
 			}
 		})
+	}
+}
+
+func TestRollingRejectsInvalidManifestLayout(t *testing.T) {
+	opt := RollingOptions{Dir: t.TempDir(), Owners: []string{"feed"}}
+	m := rollingTestBuild(t, opt, maxMemory, map[string][]string{"feed": {"only.test."}})
+	for name, corrupt := range map[string]func(*RollingManifest){
+		"":                           func(*RollingManifest) {},
+		"cursor past the last slice": func(m *RollingManifest) { m.Cursor = len(m.Slices) },
+		"empty slice":                func(m *RollingManifest) { m.Slices[0].End, m.Slices[1].Start = 0, 0 },
+		"segment from the future": func(m *RollingManifest) {
+			m.Sequence++
+			m.Segments = []rollingSegment{{Sequence: m.Sequence + 1}}
+		},
+		"too many segments": func(m *RollingManifest) {
+			for range rollingSlices {
+				m.Sequence++
+				m.Segments = append(m.Segments, rollingSegment{Sequence: m.Sequence})
+			}
+		},
+	} {
+		changed := m
+		changed.Slices, changed.Segments = slices.Clone(m.Slices), nil
+		corrupt(&changed)
+		if err := changed.CheckLayout(); (err != nil) != (name != "") {
+			t.Errorf("layout with fault %q: %v", name, err)
+		}
 	}
 }
 

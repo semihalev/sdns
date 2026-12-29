@@ -1173,6 +1173,40 @@ func TestCompactMigrationReopenRefusal(t *testing.T) {
 	testCompactMigrationRetry(t, true)
 }
 
+func TestCompactStartsOfflineFromVersion4(t *testing.T) {
+	cfg := compactConfig(t)
+	cfg.BlocklistCompactDir = compactMigrationFixture(t)
+	m, err := readCompactManifest(cfg.BlocklistCompactDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range len(m.Rolling.Owners) - compactReservedOwners {
+		cfg.BlockLists = append(cfg.BlockLists, fmt.Sprintf("http://127.0.0.1:1/%d", i))
+	}
+	// Let the fixture's store belong to these feeds.
+	m.Rolling.Owners = compactRollingOwners(cfg.BlockLists)
+	clear(m.RollingSourceMetadata)
+	for _, id := range m.Rolling.Owners[compactReservedOwners:] {
+		m.RollingSourceMetadata[id] = compactRollingSourceMetadata{}
+	}
+	data, err := compactManifestBytes(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.BlocklistCompactDir, compactManifestName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := compactFixture(t, cfg)
+	for range 2 {
+		rollingExpect(t, b, true, "added.example", "pending.example", "z1.example")
+		rollingExpect(t, b, false, "removed.example", "high.example")
+		if version := b.compact.manifest.Rolling.Version; version != 5 {
+			t.Fatalf("store version %d after start", version)
+		}
+		b = reopenCompactFixture(t, b)
+	}
+}
+
 func compactMigrationFixture(t *testing.T) string {
 	t.Helper()
 	if !compactSupported {

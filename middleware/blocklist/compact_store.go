@@ -788,17 +788,17 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			opt.FirstSegment = &compactset.RollingFirstSegment{Base: current, Owners: compactFeedOwners, MaxKeys: firstSegmentLimit(retained)}
 		}
 	}
-	opt.CheckBuild = func(owners uint64, count int) error {
+	opt.CheckBuild = func(owners uint64, count, added int) error {
 		names, retained := uint64(count), uint64(0) //nolint:gosec // distinct name count is nonnegative
 		if segment := opt.FirstSegment; segment != nil {
 			if owners&compactFeedOwners == 0 {
 				return errRollingNoFeedNames
 			}
 			if count <= segment.MaxKeys {
-				// Overlap and folding can only reduce these upper bounds.
 				live, records := previous.RecordCounts()
+				// Folding can only reduce the retained records.
 				retained = compactSizeAdd(records, names)
-				names = compactSizeAdd(live, names)
+				names = compactSizeAdd(live, uint64(added)) //nolint:gosec // added is nonnegative
 			}
 		}
 		return c.checkRollingReplacement(stage+" publication", available, rollingInstallMemory(names), names, retained)

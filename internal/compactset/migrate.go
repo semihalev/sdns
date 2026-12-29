@@ -84,14 +84,14 @@ func MigrateV4(ctx context.Context, opt RollingOptions, workspace int64, m Rolli
 	if !slices.Equal(m.Owners, opt.Owners) {
 		return RollingManifest{}, errRolling
 	}
-	// BuildRolling consumes owners serially. The first pass discovers empty
+	// BuildRolling consumes owners serially. The first scan discovers empty
 	// owners (usually both API slots and operator-local) so they cost no rescan.
-	var live uint64
+	live := ^uint64(0)
 	owners := make(map[string]func() (io.ReadCloser, error), len(m.Owners))
 	for i, id := range m.Owners {
 		owners[id] = func() (io.ReadCloser, error) {
 			bit := uint64(1) << i
-			if i != 0 && live&bit == 0 {
+			if live&bit == 0 {
 				return io.NopCloser(bytes.NewReader(nil)), nil
 			}
 			r, w := io.Pipe()

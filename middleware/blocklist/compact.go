@@ -238,6 +238,11 @@ func (b *BlockList) restoreCompactCheckpoint(manifest compactManifest) (err erro
 				return fmt.Errorf("%s is not a regular file", name)
 			}
 		}
+		// Save the rename that published this manifest before deleting the
+		// files of an older one.
+		if err = atomicfile.SyncDir(c.dir); err != nil {
+			return err
+		}
 		c.manifest = manifest
 		c.durable = compactCheckpoint{manifest: manifest, files: files}
 		if err = c.cleanupCompactFiles(false); err != nil {

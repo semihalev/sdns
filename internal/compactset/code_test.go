@@ -108,7 +108,7 @@ func TestInvalidNameCodes(t *testing.T) {
 	truncated := w.finish(append([]byte(nil), b...))
 	b = w.put(b, 'a', 8)
 	for _, code := range [][]byte{
-		nil, {0}, {128, 0}, truncated, w.finish(b),
+		nil, {0}, {128, 0}, {0xea}, truncated, w.finish(b),
 		appendCode(nil, []byte("a\nb.")), // marker outside start context
 		appendCode(nil, []byte("\n.")),   // marker without a name
 		appendCode(nil, []byte(".\n.")),  // undotted name ending in a dot
