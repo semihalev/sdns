@@ -23,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/miekg/dns"
@@ -162,7 +163,7 @@ func (c *compactManager) openRollingFeed(uris []string, uri string, body *compac
 		skipped, err := c.emitRollingResponse(w, body)
 		err = errors.Join(err, body.Close())
 		if skipped != 0 && err == nil {
-			zlog.Warn("Skipped unusable compact blocklist rows", "feed_id", compactSourceID(uri), "rows", skipped)
+			zlog.Warn("Skipped rows or names in compact blocklist; it accepts plain names and hosts rows", "feed_id", compactSourceID(uri), "rows", skipped)
 		}
 		if err != nil {
 			err = compactFeedFailure{compactFeedError(uris, uri, err)}
@@ -464,7 +465,10 @@ rows:
 		if firstRow {
 			line = bytes.TrimPrefix(line, []byte("\ufeff"))
 		}
-		line, _, _ = bytes.Cut(line, []byte{'#'})
+		line, rest, _ := bytes.Cut(bytes.TrimSpace(line), []byte{'#'})
+		// "site.test##.ad" hides an element on a page in Adblock lists. It does
+		// not block the site. Hosts rows may still end in a "##" comment.
+		element := len(line) != 0 && bytes.HasPrefix(bytes.TrimLeft(rest, "@?$%"), []byte{'#'}) && bytes.IndexFunc(line, unicode.IsSpace) < 0
 		line = bytes.TrimSpace(line)
 		if !local && !usable && len(line) != 0 && (line[0] == '<' || line[0] == '{' || line[0] == '[' && rollingJSONArrayStart(line)) {
 			return skipped + 1, fmt.Errorf("feed returned an HTML, XML, or JSON document")
@@ -485,7 +489,7 @@ rows:
 			continue
 		}
 		// Adblock headers and comments hold words, not names to block.
-		if line[0] == '!' || line[0] == '[' || !local && line[0] == '<' {
+		if element || line[0] == '!' || line[0] == '[' || !local && line[0] == '<' {
 			skipped++
 			continue
 		}
@@ -504,7 +508,7 @@ rows:
 			break
 		}
 		names := bytes.TrimSpace(line[len(first):])
-		if !local && (len(names) == 0) == rollingIPAddress(first) {
+		if (len(names) == 0) == rollingIPAddress(first) {
 			skipped++
 			continue
 		}
@@ -513,7 +517,7 @@ rows:
 		}
 		valid := validRollingName
 		if local {
-			valid = utf8.Valid
+			valid = func(field []byte) bool { return utf8.Valid(field) && !hasOtherListSyntax(field) }
 		}
 		// Validate the whole row before writing any of its aliases.
 		for field := range bytes.FieldsSeq(names) {
@@ -539,7 +543,7 @@ rows:
 		usable = true
 	}
 	if !local && !usable && skipped != 0 {
-		return skipped, fmt.Errorf("feed has no usable rules (%d skipped rows)", skipped)
+		return skipped, fmt.Errorf("feed has no plain names or hosts rows (%d skipped rows)", skipped)
 	}
 	return skipped, nil
 }
@@ -557,9 +561,14 @@ func rollingJSONArrayStart(line []byte) bool {
 	return true
 }
 
+// rollingIPAddress accepts what may start a hosts row. Some lists shorten
+// 0.0.0.0 to 0.
 func rollingIPAddress(field []byte) bool {
 	// Avoid building a netip parse error for ordinary domain rows.
 	first, last := field[0], field[len(field)-1]
+	if len(field) == 1 && first == '0' {
+		return true
+	}
 	if (first < '0' || first > '9' || last < '0' || last > '9') && bytes.IndexByte(field, ':') < 0 {
 		return false
 	}
@@ -567,8 +576,24 @@ func rollingIPAddress(field []byte) bool {
 	return err == nil
 }
 
+// otherListSyntax marks characters of Adblock, dnsmasq, Unbound, zone file and
+// URL rows. Such rows would load as names that never match a query, or worse,
+// turn a word like "in" into a rule for a top-level domain.
+var otherListSyntax = [256]bool{'"': true, '$': true, ':': true, ';': true, '=': true, '^': true, '|': true}
+
+func hasOtherListSyntax(field []byte) bool {
+	for i := 0; i < len(field); i++ {
+		if field[i] == '\\' {
+			i++ // an escaped character is part of the name
+		} else if otherListSyntax[field[i]] {
+			return true
+		}
+	}
+	return false
+}
+
 func validRollingName(field []byte) bool {
-	if !utf8.Valid(field) {
+	if !utf8.Valid(field) || hasOtherListSyntax(field) {
 		return false
 	}
 	name := string(field)
@@ -604,7 +629,7 @@ func writeRollingPlainName(out *bufio.Writer, field []byte) (bool, error) {
 	label := 0
 	for i, ch := range field {
 		switch {
-		case ch == '\\' || ch >= 0x80 || ch == ' ' || ch >= '\t' && ch <= '\r':
+		case ch == '\\' || ch >= 0x80 || ch == ' ' || ch >= '\t' && ch <= '\r' || otherListSyntax[ch]:
 			return false, nil
 		case ch == '.':
 			if label == 0 && len(field) != 1 {
@@ -641,7 +666,7 @@ func (b *BlockList) emitRollingLocal(ctx context.Context, out io.Writer, ledger 
 		frameCompactLocalFile(h, path, info.Size())
 		skipped, err := scanRollingHosts(compactFeedReader{r: io.TeeReader(f, h), ctx: ctx}, writer, true)
 		if skipped != 0 && err == nil {
-			zlog.Warn("Skipped unusable compact blocklist rows", "path", path, "rows", skipped)
+			zlog.Warn("Skipped rows or names in compact blocklist; it accepts plain names and hosts rows", "path", path, "rows", skipped)
 		}
 		return err
 	})

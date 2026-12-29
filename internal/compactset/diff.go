@@ -437,6 +437,8 @@ func (r *Rolling) rollingDiffEnds() []int {
 	return append(ends, rollingIDs)
 }
 
+// diffSeen returns one bitmap for all base names, then one per segment. A
+// segment's bits follow its file, including runs that have already folded.
 // Only the serial input pass writes the bitmaps. The removal workers read
 // them after EOF, so even the bytes at range boundaries can be shared.
 func (r *Rolling) diffSeen(available *int64) []rollingSeen {

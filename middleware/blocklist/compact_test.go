@@ -2307,11 +2307,15 @@ func TestCompactCleanupKeepsSealedCheckpoint(t *testing.T) {
 	cfg := compactConfig(t)
 	b := compactFixture(t, cfg)
 	c := b.compact
+	var sealed uint64
 	// The second build supersedes a checkpoint that is waiting to be saved.
 	for _, body := range []string{"sealed.test\n", "new.test\n"} {
 		writeCompactLocal(t, cfg.BlockListDir, body)
 		if err := b.buildRolling(false, 1<<30, rollingInstallWorkspace, false); err != nil {
 			t.Fatal(err)
+		}
+		if sealed == 0 {
+			sealed = c.manifest.Rolling.Sequence
 		}
 		c.checkpointDeadline = time.Now().Add(-time.Second)
 	}
@@ -2323,6 +2327,9 @@ func TestCompactCleanupKeepsSealedCheckpoint(t *testing.T) {
 	}
 	if err := c.checkpointCompact(); err != nil {
 		t.Fatal(err)
+	}
+	if m, err := readCompactManifest(c.dir); err != nil || m.Rolling.Sequence != sealed {
+		t.Fatalf("saved another checkpoint than the waiting one: %v", err)
 	}
 	writeCompactLocal(t, cfg.BlockListDir, "sealed.test\n") // publish nothing newer
 	rollingExpect(t, reopenCompactFixture(t, b), true, "sealed.test")
@@ -2747,12 +2754,33 @@ func TestCompactRemoteHostsParsing(t *testing.T) {
 func TestCompactLocalHostsParsing(t *testing.T) {
 	var out strings.Builder
 	writer := bufio.NewWriter(&out)
-	input := "[Adblock Plus 2.0]\n! Blocks ads in com\nignored-column UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n0.0.0.0 left.test " + strings.Repeat("x", compactset.MaxKey+1) + " right.test\n"
+	input := "[Adblock Plus 2.0]\n! Blocks ads in com\n0.0.0.0 UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n0.0.0.0 left.test " + strings.Repeat("x", compactset.MaxKey+1) + " right.test\n"
 	if skipped, err := scanRollingHosts(strings.NewReader(input), writer, true); err != nil || skipped != 4 {
 		t.Fatalf("local skipped %d, error %v", skipped, err)
 	}
 	if err := writer.Flush(); err != nil || out.String() != "upper..test.\nleft.test.\nright.test.\n" {
 		t.Fatalf("local parse = %q, %v", out.String(), err)
+	}
+}
+
+func TestCompactSkipsOtherListFormats(t *testing.T) {
+	other := []string{
+		"site.test##+js(set-cookie, GPC, 1)", "site.test,news.test#@#.ad", "site.test#@$?#p { color: red }",
+		"||ads.test^", "@@||good.test^", "ads.test$popup",
+		"address=/ads.test/0.0.0.0", `local-zone: "ads.test" always_nxdomain`, "http://ads.test/x",
+		"; Blocks names in .to", "$TTL 300", "ads.test IN CNAME .", "0.0.0.0 ads.test ; seen in ad",
+	}
+	rows := strings.Join(other, "\n") + "\n"
+	for _, local := range []bool{false, true} {
+		var out strings.Builder
+		writer := bufio.NewWriter(&out)
+		skipped, err := scanRollingHosts(strings.NewReader(rows+"plain.test\u2003## comment\n0.0.0.0 hosts.test## comment\n0 zero.test a\\;b.test\n"), writer, local)
+		if err := errors.Join(err, writer.Flush()); err != nil || skipped != len(other) || out.String() != "plain.test.\nhosts.test.\nzero.test.\na\\;b.test.\n" {
+			t.Errorf("local %t: parse = %q, skipped %d, error %v", local, out.String(), skipped, err)
+		}
+	}
+	if _, err := scanRollingHosts(strings.NewReader(rows), bufio.NewWriter(io.Discard), false); err == nil {
+		t.Error("accepted a feed without usable rows")
 	}
 }
 

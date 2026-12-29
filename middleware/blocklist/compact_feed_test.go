@@ -161,11 +161,13 @@ func TestCompactFeedFraming(t *testing.T) {
 func TestCompactFeedProgress(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		bytes int // sent every 100 ms for a minute of virtual time
+		bytes int // sent every 100 ms of virtual time
+		total int
 	}{
-		{"2 Mbit/s", 25000},
-		{"stalled", 0},
-		{"trickle", 1},
+		{"2 Mbit/s", 25000, 15_000_000},
+		{"slowest allowed", 13108, 650 * 13108}, // 128 KiB/s, longer than the 30 seconds saved up at most
+		{"stalled", 0, 15_000_000},
+		{"trickle", 1, 15_000_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -183,7 +185,7 @@ func TestCompactFeedProgress(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 15000000\r\nConnection: close\r\n\r\n")
+					_, _ = fmt.Fprintf(server, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", tc.total)
 					if tc.bytes == 0 {
 						// A fast start must not bank more than 30 seconds.
 						_, _ = server.Write(make([]byte, 256<<10))
@@ -193,7 +195,7 @@ func TestCompactFeedProgress(t *testing.T) {
 					tick := time.NewTicker(100 * time.Millisecond)
 					defer tick.Stop()
 					buf := make([]byte, tc.bytes)
-					for range 600 {
+					for range tc.total / tc.bytes {
 						select {
 						case <-t.Context().Done():
 							return
@@ -215,8 +217,8 @@ func TestCompactFeedProgress(t *testing.T) {
 				defer body.Close()
 				start := time.Now()
 				n, err := io.Copy(io.Discard, body)
-				if tc.bytes == 25000 {
-					if err != nil || n != 15_000_000 {
+				if tc.bytes > 1 {
+					if err != nil || n != int64(tc.total) {
 						t.Fatalf("steady transfer: %d bytes, %v", n, err)
 					}
 				} else if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed < 30*time.Second || elapsed > 31*time.Second {
@@ -225,38 +227,6 @@ func TestCompactFeedProgress(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestCompactFeedSteadyDownload(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r, w := io.Pipe()
-		defer r.Close()
-		go func() {
-			defer w.Close()
-			buf := make([]byte, 128<<10)
-			for range 65 {
-				time.Sleep(time.Second)
-				if _, err := w.Write(buf); err != nil {
-					return
-				}
-			}
-		}()
-		client := &http.Client{Transport: compactFeedTransport(func(r2 *http.Request) (*http.Response, error) {
-			return &http.Response{Request: r2, StatusCode: http.StatusOK, Body: r}, nil
-		})}
-		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://feed.test/", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, body, err := doCompactFeedRequest(client, request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer body.Close()
-		if _, err := io.Copy(io.Discard, body); err != nil {
-			t.Fatal(err)
-		}
-	})
 }
 
 func TestCompactConfirmationDelay(t *testing.T) {
