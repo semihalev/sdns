@@ -18,6 +18,7 @@ blocklist_compact = true
 # blocklist_compact_dir = "/var/lib/sdns/blocklist-compact"
 # blocklist_refresh_interval = "24h"
 # blocklist_checkpoint_window = "24h"
+# blocklist_build_memory = "auto"
 ```
 
 ## Settings and storage
@@ -27,10 +28,12 @@ blocklist_compact = true
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
 | `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A startup pass in which no feed answers is retried a few times over about a minute. There is no periodic pass without remote URLs. |
-| `blocklist_checkpoint_window` | `"24h"` when enabled | Time before capturing uncheckpointed policy. Explicit `"0s"` makes it eligible for capture immediately; disk I/O still runs in the background. |
+| `blocklist_checkpoint_window` | `"24h"` when enabled | sdns starts saving the first downloaded names right away. This delay applies to later changes. Set `"0s"` for no delay. |
+| `blocklist_build_memory` | `"auto"` | RAM for sorted names during a build. `"auto"` uses up to 64 MiB. Set `"0"` to use temporary files or choose a whole number from `"1MiB"` to `"1024MiB"`. |
 
 Both durations must be nonnegative, and positive values require compact mode.
-Restart to change any of these four settings or the feed URLs.
+A positive memory limit also requires compact mode.
+Restart to change any of these settings or the feed URLs.
 
 Use a writable directory on persistent storage such as flash, not tmpfs.
 Keep it separate from `blocklistdir`: neither directory may contain the other.
@@ -94,13 +97,34 @@ If the cgroup mount is absent or is not v2, or permissions prevent probing its
 limits, only `MemAvailable` applies.
 The checks estimate memory to prepare the update and reopen it later. They do
 not cap the process or account for future changes in available RAM. Mapped
-pages still use RAM when resident. If a delta is too large or does not fit in
-memory, sdns can try a streaming rebuild, which can fetch changed feeds again.
-If the replacement cannot be admitted, the existing policy stays active. If the
+pages still use RAM when resident.
+
+While no feed has stored names, sdns requests each feed at most once per pass.
+Normally, sdns stores up to 480,000 distinct names across all feeds as one
+update. Larger lists or local changes too large for an update cause sdns to
+build the full index.
+
+sdns keeps sorted names in RAM while space allows and writes the rest to
+temporary files. Leave `blocklist_build_memory` on `"auto"` unless you need
+to save RAM or reduce flash writes. This setting does not limit total sdns
+memory or change how often feeds refresh.
+
+Look for `Compact blocklist first load complete` or `Compact blocklist rebuilt`
+in the log. `sort_memory_bytes` and `sort_disk_bytes` show how many bytes of
+sorted names went to RAM and to temporary files. They are totals, not peak
+RAM or all disk writes. If `sort_disk_bytes` is zero, a higher limit won't
+help. Otherwise, try a higher limit if you have RAM to spare.
+
+On Linux, the automatic limit depends on available memory. On macOS, it is
+64 MiB. A fixed amount replaces the automatic limit. On Linux, sdns still
+checks free memory before keeping each part and uses temporary files when
+memory is short. On macOS, sdns skips this check. Both systems check disk space.
+
+On later updates, if a delta is too large or does not fit in memory, sdns
+can try a streaming rebuild, which can fetch changed feeds again.
+If the replacement does not fit, the existing policy stays active. If the
 checkpoint itself cannot be opened at startup, sdns does not fall back to an
 empty list.
-On macOS, no system RAM probe or admission gate runs; the workspace budget is
-capped at 1 GiB. Filesystem space checks still apply.
 
 Before staging a candidate, sdns budgets its writes against usable free space
 on the compact filesystem, leaving the greater of 32 MiB or 10% of filesystem
@@ -111,11 +135,16 @@ syncs the new files individually.
 
 ## Checkpoints and recovery
 
-First install and startup rebuilds after a change to feed URLs wait for a
-durable checkpoint before replacing the policy. Later changes can serve
-before they are checkpointed. The first uncheckpointed manifest
-change, including a metadata-only change, starts the window. Later changes
-do not extend its deadline. The window is not a guarantee that the checkpoint
+On first install, sdns saves the initial local rules before serving them.
+Startup rebuilds after a change to feed URLs also wait for a checkpoint.
+
+When sdns first stores downloaded names, it starts saving them in the
+background without waiting for the checkpoint window. A restart in the
+first moments can still lose them.
+
+Later changes can take effect before they are saved. The first unsaved
+change, even to feed metadata alone, starts the window. Later changes do
+not extend its deadline. The window is not a guarantee that the checkpoint
 will finish by then. A recoverable write failure leaves the previous checkpoint
 in place. Failed checkpoint writes and API folds each retry after one second,
 doubling up to five minutes, independently of the checkpoint window. An
@@ -143,5 +172,6 @@ not yet durable.
 
 To switch back, reconcile manual API additions and removals with the map
 backend's inputs first; it does not import them from compact storage. Set
-`blocklist_compact = false`, remove any positive compact durations, and restart.
+`blocklist_compact = false`, remove any positive compact durations and any
+positive `blocklist_build_memory` limit, and restart.
 The compact directory stays on disk.

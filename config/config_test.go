@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/miekg/dns"
 	"github.com/semihalev/zlog/v2"
 )
@@ -306,6 +307,65 @@ func TestDuration_UnmarshalText(t *testing.T) {
 				}
 				if d.Duration != tt.want {
 					t.Errorf("Duration = %v, want %v", d.Duration, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestBlocklistBuildMemory(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    uint64
+		fixed   bool
+		wantErr bool
+	}{
+		{"", 0, false, false}, // omitted
+		{`"auto"`, 0, false, false},
+		{`"0"`, 0, true, false},
+		{"0", 0, true, false},
+		{`"1MiB"`, 1 << 20, true, false},
+		{`"32MiB"`, 32 << 20, true, false},
+		{`"1024MiB"`, 1 << 30, true, false},
+		{`""`, 0, false, true},
+		{"32", 0, false, true},
+		{`"0MiB"`, 0, false, true},
+		{`"-1MiB"`, 0, false, true},
+		{`"1.5MiB"`, 0, false, true},
+		{`"1MB"`, 0, false, true},
+		{`"1025MiB"`, 0, false, true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			var cfg Config
+			input := ""
+			if tc.value != "" {
+				input = "blocklist_build_memory = " + tc.value
+			}
+			_, err := toml.Decode(input, &cfg)
+			if tc.wantErr {
+				if err == nil || strings.Count(err.Error(), "blocklist_build_memory") != 1 || !strings.Contains(err.Error(), "1024MiB") {
+					t.Fatalf("expected a blocklist_build_memory usage error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := cfg.BlocklistBuildMemory.Bytes(); n != tc.want || ok != tc.fixed {
+				t.Fatalf("Bytes() = (%d, %t), want (%d, %t)", n, ok, tc.want, tc.fixed)
+			}
+			err = cfg.Validate()
+			if tc.want > 0 {
+				if err == nil || !strings.Contains(err.Error(), "blocklist_build_memory requires blocklist_compact") {
+					t.Fatalf("expected compact mode requirement, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+				cfg.BlocklistCompact = true
+				if err := cfg.Validate(); err != nil {
+					t.Fatal(err)
 				}
 			}
 		})

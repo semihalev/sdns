@@ -1044,7 +1044,8 @@ func (z *rollingCollector) finish(ctx context.Context) error {
 	bufSize := int(min(4<<10, max(256, z.budget/8)))
 	keySize := max(256, 2*z.maxRecord)
 	fan := int(min(fanIn, max(2, (z.budget-int64(bufSize))/int64(keySize+bufSize))))
-	pass, _, count, err := reduceRuns(ctx, z.name, z.runs, 1, fan, bufSize, z.admitWrite)
+	store := rollingRunStore{admitWrite: z.admitWrite}
+	pass, _, count, err := store.reduceRuns(ctx, z.name, z.runs, 1, fan, bufSize)
 	if err != nil {
 		return err
 	}

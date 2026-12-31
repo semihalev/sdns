@@ -187,7 +187,7 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 		if err := c.createJournal(c.journal); err != nil {
 			return installed, err
 		}
-		if err := b.buildRolling(false, available, workspace); err != nil {
+		if err := b.buildRolling(false, available, workspace, false); err != nil {
 			return installed, fmt.Errorf("load compact blocklist: %w", err)
 		}
 	} else {
@@ -195,7 +195,7 @@ func (b *BlockList) initCompact(admission compactAdmissionObserver) (installed b
 		if !slices.Equal(c.manifest.Rolling.Owners, compactRollingOwners(b.cfg.BlockLists)) {
 			available, workspace, rebuildErr := c.admitRolling(admitInstall, "rebuild")
 			if rebuildErr == nil {
-				rebuildErr = b.buildRolling(false, available, workspace)
+				rebuildErr = b.buildRolling(false, available, workspace, false)
 				c.sweepCompactFiles("rebuild", nil)
 			}
 			if rebuildErr != nil {

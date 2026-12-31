@@ -5,10 +5,13 @@ package blocklist
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/semihalev/sdns/internal/compactset"
@@ -157,5 +160,47 @@ func TestCompactRestartAdmissionCountsVerificationScratch(t *testing.T) {
 	budget++
 	if _, _, err := c.admitRolling(admitRestart, "restart"); err != nil {
 		t.Fatalf("refused restart with sufficient scratch: %v", err)
+	}
+}
+
+func TestCompactFirstLoadRefusedForMemory(t *testing.T) {
+	var requests atomic.Int32
+	b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, "feed.test\n")
+	}, "/")
+	b.compact.admissionObserver.memory = func() (uint64, error) { return compactDeviceReserve - 1, nil }
+	if err := b.refreshCompact(true); !errors.Is(err, errRollingRAM) || requests.Load() != 0 {
+		t.Fatalf("got %v and %d requests, want memory refusal before download", err, requests.Load())
+	}
+	rollingExpect(t, b, true, "local.test")
+	rollingExpect(t, b, false, "feed.test")
+}
+
+func TestCompactBuildMemorySamples(t *testing.T) {
+	b := compactFixture(t, compactConfig(t))
+	if err := b.cfg.BlocklistBuildMemory.UnmarshalText([]byte("64MiB")); err != nil {
+		t.Fatal(err)
+	}
+	const size = 2 << 20
+	free := uint64(compactDeviceReserve + 2*size)
+	var err error
+	b.compact.admissionObserver.memory = func() (uint64, error) { return free, err }
+	keep := func() bool { return b.keepRollingRun(64<<20, size, size) }
+	if !keep() {
+		t.Fatal("refused run at the reserve")
+	}
+	free--
+	if keep() {
+		t.Fatal("kept run below the reserve")
+	}
+	free++
+	err = os.ErrPermission
+	if keep() {
+		t.Fatal("kept run without a sample")
+	}
+	err = nil
+	if !keep() {
+		t.Fatal("refusal prevented a later run from using memory")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -43,8 +44,16 @@ type Config struct {
 	// A positive interval must be at least one minute.
 	BlocklistRefreshInterval Duration `toml:"blocklist_refresh_interval"`
 
-	// BlocklistCheckpointWindow delays checkpoint capture after activation.
+	// BlocklistCheckpointWindow sets the delay before saving later changes.
+	// It defaults to 24h. Set "0s" for no delay. sdns starts saving the
+	// first downloaded names right away.
 	BlocklistCheckpointWindow Duration `toml:"blocklist_checkpoint_window"`
+
+	// BlocklistBuildMemory limits RAM for sorted names while sdns builds
+	// a compact blocklist, not total sdns memory. "auto" uses up to 64 MiB.
+	// "0" uses temporary files. "1MiB" to "1024MiB" sets a fixed limit.
+	// Linux still checks free memory.
+	BlocklistBuildMemory MemoryLimit `toml:"blocklist_build_memory"`
 
 	RootServers  []string
 	Root6Servers []string
@@ -727,6 +736,34 @@ func (d *Duration) UnmarshalText(text []byte) error {
 	return err
 }
 
+// MemoryLimit is a TOML size in whole MiB, or "auto". The zero value is "auto".
+type MemoryLimit struct {
+	bytes uint64
+	fixed bool
+}
+
+func (m *MemoryLimit) UnmarshalText(text []byte) error {
+	switch value := string(text); value {
+	case "auto":
+		*m = MemoryLimit{}
+	case "0":
+		*m = MemoryLimit{fixed: true}
+	default:
+		number, suffix := strings.CutSuffix(value, "MiB")
+		mib, err := strconv.ParseUint(number, 10, 64)
+		if !suffix || err != nil || mib < 1 || mib > 1024 {
+			return fmt.Errorf(`expected "auto", "0" or a whole number from "1MiB" to "1024MiB"`)
+		}
+		*m = MemoryLimit{bytes: mib << 20, fixed: true}
+	}
+	return nil
+}
+
+// Bytes returns a fixed limit. ok is false for "auto".
+func (m MemoryLimit) Bytes() (n uint64, ok bool) {
+	return m.bytes, m.fixed
+}
+
 var defaultConfig = `
 # ============================
 # Basic Server Configuration
@@ -995,9 +1032,13 @@ blocklist_compact_dir = ""
 # Compact feed refresh delay between passes; zero limits refresh to startup.
 # A positive interval must be at least one minute.
 blocklist_refresh_interval = "0s"
-# Compact checkpoint delay; omitted defaults to 24h. Zero makes capture eligible
-# immediately; checkpointing remains asynchronous.
+# sdns starts saving the first downloaded names right away.
+# Later changes wait 24h by default. Set "0s" for no delay.
 # blocklist_checkpoint_window = "24h"
+# RAM for sorted names while sdns builds a compact blocklist, not total
+# sdns memory. "auto" uses up to 64 MiB. "0" uses temporary files.
+# "1MiB" to "1024MiB" sets a fixed limit. Linux still checks free memory.
+# blocklist_build_memory = "auto"
 
 # Response IP for blocked A queries (IPv4)
 nullroute = "0.0.0.0"
