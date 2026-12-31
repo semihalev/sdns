@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
+	"github.com/semihalev/sdns/internal/dnssec"
 )
 
 // Aggressive proof classification is optional provenance work performed only

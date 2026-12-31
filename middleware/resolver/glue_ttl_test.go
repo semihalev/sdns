@@ -12,6 +12,32 @@ import (
 	"github.com/semihalev/sdns/internal/lease"
 )
 
+// TestGlueBelongsToItsHost: an entry is found only for the host it was
+// stored for.
+func TestGlueBelongsToItsHost(t *testing.T) {
+	const one, two = "ns1.one.example.", "ns1.two.example."
+	r := &Resolver{glueV4: cache.New[*glueEntry](16), glueV6: cache.New[*glueEntry](16)}
+	r.addIPv4Cache(map[string]nsAddrs{one: {addrs: []netip.Addr{netip.MustParseAddr("192.0.2.1")}, ttl: 300}})
+	r.addIPv6Cache(map[string]nsAddrs{one: {addrs: []netip.Addr{netip.MustParseAddr("2001:db8::1")}, ttl: 300}})
+	for qtype, c := range map[uint16]*cache.Cache[*glueEntry]{dns.TypeA: r.glueV4, dns.TypeAAAA: r.glueV6} {
+		e, ok := c.Get(cache.Key(dns.Question{Name: one, Qtype: qtype, Qclass: dns.ClassINET}))
+		if !ok {
+			t.Fatal("glue not cached")
+		}
+		c.Add(cache.Key(dns.Question{Name: two, Qtype: qtype, Qclass: dns.ClassINET}), e)
+	}
+
+	if got, _, ok := r.getIPv4Cache(two); ok {
+		t.Errorf("%s was given %v, another host's address", two, got)
+	}
+	if got, _, ok := r.getIPv6Cache(two); ok {
+		t.Errorf("%s was given %v, another host's address", two, got)
+	}
+	if _, _, ok := r.getIPv4Cache(one); !ok {
+		t.Error("a host lost its own glue")
+	}
+}
+
 // TestGlueCacheHonorsTTL pins the horizon on nameserver addresses. The glue
 // caches used to hold bare address slices until eviction pressure, so a
 // renumbered nameserver's old address kept being handed out for as long as
@@ -46,7 +72,7 @@ func TestGlueCacheHonorsTTL(t *testing.T) {
 
 	t.Run("an expired entry misses and deletes itself", func(t *testing.T) {
 		key := cache.Key(dns.Question{Name: "old.example.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET})
-		r.glueV6.Add(key, &glueEntry{addrs: []netip.Addr{addr}, expiresAt: time.Now().Add(-time.Second).UnixNano()})
+		r.glueV6.Add(key, &glueEntry{host: "old.example.", addrs: []netip.Addr{addr}, expiresAt: time.Now().Add(-time.Second).UnixNano()})
 		if _, _, ok := r.getIPv6Cache("old.example."); ok {
 			t.Fatal("expired glue served")
 		}
@@ -68,7 +94,7 @@ func TestGlueCacheHitDoesNotRenewHorizon(t *testing.T) {
 	const host = "ns.renew.example."
 	key := cache.Key(dns.Question{Name: host, Qtype: dns.TypeA, Qclass: dns.ClassINET})
 	expiresAt := time.Now().Add(5 * time.Second).UnixNano()
-	r.glueV4.Add(key, &glueEntry{addrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")}, expiresAt: expiresAt})
+	r.glueV4.Add(key, &glueEntry{host: host, addrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")}, expiresAt: expiresAt})
 
 	authservers := &authority.Servers{Zone: "renew.example."}
 	hosts := hostSet{host: struct{}{}}

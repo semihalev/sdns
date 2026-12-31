@@ -431,7 +431,9 @@ func TestExpireBoundsRewritesIntoOneBucket(t *testing.T) {
 				}
 			}()
 		}
+		expired := make(chan struct{})
 		go func() {
+			defer close(expired)
 			for {
 				select {
 				case <-stop:
@@ -443,6 +445,8 @@ func TestExpireBoundsRewritesIntoOneBucket(t *testing.T) {
 		}()
 		wg.Wait()
 		close(stop)
+		// Expire reads compactSlack, which the test puts back as it returns.
+		<-expired
 		clock.Store(int64(10 * time.Second))
 		c.Expire(judge)
 		if n := filed(c); n > 2*16+int(compactSlack) {

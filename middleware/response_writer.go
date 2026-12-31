@@ -124,7 +124,7 @@ func (w *responseWriter) Reset(rw Transport) {
 	}
 
 	// Propagate an Internal() signal from any writer that exposes it.
-	// Today that's the mock.Writer-with-sentinel path plus the
+	// Today that's the bufwriter.Writer-with-sentinel path plus the
 	// queryer.BufferWriter used by the internal sub-pipeline. The
 	// sentinel comparison above stays as fallback for plugin compat;
 	// this interface check is the supported channel for new code.

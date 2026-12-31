@@ -264,7 +264,7 @@ func TestProcessDelegation_RejectsNonProgressingReferral(t *testing.T) {
 	}
 
 	// And nothing may have been written to the delegation cache.
-	if _, gerr := r.delegations.Get(cache.Key(dns.Question{Name: "loop.ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true)); gerr == nil {
+	if _, gerr := r.delegations.Get(cache.Key(dns.Question{Name: "loop.ghostzone.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, true), "loop.ghostzone."); gerr == nil {
 		t.Fatal("a non-progressing referral must not populate the delegation cache")
 	}
 }

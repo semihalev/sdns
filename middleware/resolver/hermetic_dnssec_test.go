@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/sdns/internal/dnsutil"
 	"github.com/semihalev/sdns/middleware"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 )
 
 func hermeticAsk(t *testing.T, handler *DNSHandler, qname string, qtype uint16) *dns.Msg {

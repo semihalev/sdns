@@ -16,7 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/semihalev/sdns/internal/atomicfile"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/zlog/v2"
 )
 

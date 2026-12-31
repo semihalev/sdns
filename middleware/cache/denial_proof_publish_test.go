@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
+	"github.com/semihalev/sdns/internal/dnssec"
 )
 
 // TestDenialProofAdmissionPublishesOnce pins the cost of admitting one proof

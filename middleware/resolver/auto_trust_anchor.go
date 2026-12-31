@@ -12,10 +12,10 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/internal/atomicfile"
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/sdns/internal/dnsutil"
 	"github.com/semihalev/sdns/internal/metric"
 	"github.com/semihalev/sdns/middleware"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 	"github.com/semihalev/zlog/v2"
 )
 

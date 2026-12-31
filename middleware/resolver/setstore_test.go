@@ -51,16 +51,16 @@ func TestDNSHandlerPurge(t *testing.T) {
 
 	// Non-NS qtype: must be a no-op.
 	h.Purge(dns.Question{Name: "example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
-	if _, err := h.resolver.delegations.Get(cache.Key(nsQuestion, false)); err != nil {
+	if _, err := h.resolver.delegations.Get(cache.Key(nsQuestion, false), nsQuestion.Name); err != nil {
 		t.Fatal("Purge on TypeA must not evict NS cache entry")
 	}
 
 	// NS qtype: clears both CD variants.
 	h.Purge(nsQuestion)
-	if _, err := h.resolver.delegations.Get(cache.Key(nsQuestion, false)); err == nil {
+	if _, err := h.resolver.delegations.Get(cache.Key(nsQuestion, false), nsQuestion.Name); err == nil {
 		t.Fatal("Purge on TypeNS must evict CD=false entry")
 	}
-	if _, err := h.resolver.delegations.Get(cache.Key(nsQuestion, true)); err == nil {
+	if _, err := h.resolver.delegations.Get(cache.Key(nsQuestion, true), nsQuestion.Name); err == nil {
 		t.Fatal("Purge on TypeNS must evict CD=true entry")
 	}
 }

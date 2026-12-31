@@ -13,8 +13,8 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/semihalev/sdns/config"
+	"github.com/semihalev/sdns/internal/bufwriter"
 	"github.com/semihalev/sdns/internal/contextutil"
-	"github.com/semihalev/sdns/internal/mock"
 	"github.com/semihalev/sdns/middleware"
 	"github.com/semihalev/sdns/server/doh"
 	"github.com/semihalev/zlog/v2"
@@ -225,7 +225,7 @@ func (s *Server) serveMsgBy(
 // dohWriter is a DoH request's transport, which says whether its
 // connection proved the client's address.
 type dohWriter struct {
-	*mock.Writer
+	*bufwriter.Writer
 	verified bool
 }
 
@@ -283,12 +283,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// source nothing has proved yet.
 	verified := r.ProtoMajor < 3 || (r.TLS != nil && r.TLS.HandshakeComplete)
 	handle := func(req *dns.Msg) *dns.Msg {
-		mw := mock.NewWriter("doh", r.RemoteAddr)
-		s.ServeMsg(r.Context(), dohWriter{mw, verified}, req)
-		if !mw.Written() {
+		bw := bufwriter.NewWriter("doh", r.RemoteAddr)
+		s.ServeMsg(r.Context(), dohWriter{bw, verified}, req)
+		if !bw.Written() {
 			return nil
 		}
-		return mw.Msg()
+		return bw.Msg()
 	}
 
 	var handlerFn func(http.ResponseWriter, *http.Request)

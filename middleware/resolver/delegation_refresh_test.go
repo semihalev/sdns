@@ -74,7 +74,7 @@ func TestDelegationRefreshedBeforeItsLeaseEnds(t *testing.T) {
 	key := cache.Key(dns.Question{Name: "refresh.test.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, false)
 
 	resolveA(t, h, "a.refresh.test.")
-	first, err := r.delegations.Get(key)
+	first, err := r.delegations.Get(key, "refresh.test.")
 	if err != nil {
 		t.Fatalf("delegation not cached: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestDelegationRefreshedBeforeItsLeaseEnds(t *testing.T) {
 
 	var renewed time.Time
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if d, err := r.delegations.Get(key); err == nil && d != first {
+		if d, err := r.delegations.Get(key, "refresh.test."); err == nil && d != first {
 			renewed = d.Lease.Mono().Until
 			break
 		}
@@ -149,7 +149,7 @@ func TestDelegationRefreshFailureKeepsTheOldLease(t *testing.T) {
 	key := cache.Key(dns.Question{Name: "refresh.test.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, false)
 
 	resolveA(t, h, "a.refresh.test.")
-	first, err := r.delegations.Get(key)
+	first, err := r.delegations.Get(key, "refresh.test.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,11 +164,11 @@ func TestDelegationRefreshFailureKeepsTheOldLease(t *testing.T) {
 	// The refresh runs against the silent root while the old lease runs
 	// out; the entry is the very one stored to its end and gone after it.
 	time.Sleep(time.Until(oldEnd.Add(-100 * time.Millisecond)))
-	if d, err := r.delegations.Get(key); err != nil || d != first {
+	if d, err := r.delegations.Get(key, "refresh.test."); err != nil || d != first {
 		t.Fatalf("the delegation did not serve to its old end unchanged (err %v)", err)
 	}
 	time.Sleep(time.Until(oldEnd.Add(100 * time.Millisecond)))
-	if _, err := r.delegations.Get(key); err == nil {
+	if _, err := r.delegations.Get(key, "refresh.test."); err == nil {
 		t.Fatal("the delegation outlived its lease after a failed refresh")
 	}
 
@@ -202,7 +202,7 @@ func TestDelegationRefreshInheritsTheParentCut(t *testing.T) {
 	key := cache.Key(dns.Question{Name: "refresh.test.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, false)
 
 	resolveA(t, h, "a.refresh.test.")
-	first, err := r.delegations.Get(key)
+	first, err := r.delegations.Get(key, "refresh.test.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestDelegationRefreshInheritsTheParentCut(t *testing.T) {
 
 	var renewed time.Time
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if d, err := r.delegations.Get(key); err == nil && d != first {
+		if d, err := r.delegations.Get(key, "refresh.test."); err == nil && d != first {
 			renewed = d.Lease.Mono().Until
 			break
 		}
@@ -248,14 +248,14 @@ func TestLocalRootDelegationRenewedFromTheCopy(t *testing.T) {
 	if _, handled := r.consultLocalRoot(context.Background(), localRootState("www.example.com.", dns.TypeA, false)); handled {
 		t.Fatal("referral consult synthesized an answer")
 	}
-	first, err := r.delegations.Get(key)
+	first, err := r.delegations.Get(key, "com.")
 	if err != nil {
 		t.Fatalf("TLD delegation not installed: %v", err)
 	}
 
 	again := localRootState("www.example.com.", dns.TypeA, false)
 	r.consultLocalRoot(context.Background(), again)
-	if d, _ := r.delegations.Get(key); d != first || again.servers != first.Servers {
+	if d, _ := r.delegations.Get(key, "com."); d != first || again.servers != first.Servers {
 		t.Fatal("a walk that is not a refresh renewed the TLD delegation")
 	}
 
@@ -263,7 +263,7 @@ func TestLocalRootDelegationRenewedFromTheCopy(t *testing.T) {
 	target := &refreshTarget{key: key, from: first}
 	refresh.refresh = target
 	r.consultLocalRoot(context.Background(), refresh)
-	renewed, err := r.delegations.Get(key)
+	renewed, err := r.delegations.Get(key, "com.")
 	if err != nil || renewed == first || !target.renewed.Load() {
 		t.Fatalf("refresh did not renew the TLD delegation from the copy (err %v)", err)
 	}
@@ -281,7 +281,7 @@ func TestLocalRootDelegationRenewedFromTheCopy(t *testing.T) {
 	staleTarget := &refreshTarget{key: key, from: first}
 	stale.refresh = staleTarget
 	r.consultLocalRoot(context.Background(), stale)
-	if d, _ := r.delegations.Get(key); d != renewed || staleTarget.renewed.Load() || stale.servers != renewed.Servers {
+	if d, _ := r.delegations.Get(key, "com."); d != renewed || staleTarget.renewed.Load() || stale.servers != renewed.Servers {
 		t.Fatal("a refresh overwrote the entry that replaced the one it set out from")
 	}
 
@@ -292,7 +292,7 @@ func TestLocalRootDelegationRenewedFromTheCopy(t *testing.T) {
 	if _, handled := r.consultLocalRoot(context.Background(), gone); handled {
 		t.Fatal("referral consult synthesized an answer")
 	}
-	if _, err := r.delegations.Get(key); err == nil {
+	if _, err := r.delegations.Get(key, "com."); err == nil {
 		t.Fatal("a refresh brought back a purged TLD delegation")
 	}
 }
@@ -358,7 +358,7 @@ func TestDelegationRefreshRenewsOnlyItsOwnEntry(t *testing.T) {
 	key := cache.Key(dns.Question{Name: "refresh.test.", Qtype: dns.TypeNS, Qclass: dns.ClassINET}, false)
 
 	resolveA(t, h, "a.refresh.test.")
-	first, err := r.delegations.Get(key)
+	first, err := r.delegations.Get(key, "refresh.test.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,26 +367,26 @@ func TestDelegationRefreshRenewsOnlyItsOwnEntry(t *testing.T) {
 	if r.refreshDelegation(context.Background(), "refresh.test.", false, first) {
 		t.Fatal("a refresh of a purged delegation reported a renewal")
 	}
-	if _, err := r.delegations.Get(key); err == nil {
+	if _, err := r.delegations.Get(key, "refresh.test."); err == nil {
 		t.Fatal("a refresh brought back a purged delegation")
 	}
 
 	resolveA(t, h, "a.refresh.test.")
-	newer, err := r.delegations.Get(key)
+	newer, err := r.delegations.Get(key, "refresh.test.")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.refreshDelegation(context.Background(), "refresh.test.", false, first) {
 		t.Fatal("a refresh of a replaced delegation reported a renewal")
 	}
-	if d, err := r.delegations.Get(key); err != nil || d != newer {
+	if d, err := r.delegations.Get(key, "refresh.test."); err != nil || d != newer {
 		t.Fatal("a refresh overwrote the delegation that replaced its own")
 	}
 
 	if !r.refreshDelegation(context.Background(), "refresh.test.", false, newer) {
 		t.Fatal("a refresh of the live delegation did not renew it")
 	}
-	if d, err := r.delegations.Get(key); err != nil || d == newer {
+	if d, err := r.delegations.Get(key, "refresh.test."); err != nil || d == newer {
 		t.Fatal("the live delegation was not renewed")
 	}
 }
@@ -493,7 +493,7 @@ func TestRenewingStoresNoProvisionalDelegation(t *testing.T) {
 	if _, err := r.resolveV4Host(renewing, q, servers(), key, nil, host, false, lease.Lease{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.delegations.Get(key); err == nil {
+	if _, err := r.delegations.Get(key, "lease.example."); err == nil {
 		t.Fatal("a renewing lookup stored a provisional delegation")
 	}
 
@@ -512,7 +512,7 @@ func TestRenewingStoresNoProvisionalDelegation(t *testing.T) {
 			t.Fatal("the deferred enrichment never ran")
 		}
 	}
-	if _, err := r.delegations.Get(key); err == nil {
+	if _, err := r.delegations.Get(key, "lease.example."); err == nil {
 		t.Fatal("a deferred renewing lookup stored a provisional delegation")
 	}
 
@@ -521,7 +521,7 @@ func TestRenewingStoresNoProvisionalDelegation(t *testing.T) {
 	if _, err := r.resolveV4Host(other, q, servers(), key, nil, host, false, lease.Lease{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.delegations.Get(key); err != nil {
+	if _, err := r.delegations.Get(key, "lease.example."); err != nil {
 		t.Fatal("a lookup for another delegation lost its provisional entry")
 	}
 }

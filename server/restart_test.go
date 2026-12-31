@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,48 +16,38 @@ import (
 
 // dualStackFreeAddr finds a loopback port both transports will accept.
 //
-// The server binds UDP and TCP on one address, but only one of them can
-// draw the port from :0, and Windows keeps per-protocol exclusion ranges:
-// a port one protocol is given is not necessarily one the other may bind.
-// Which side draws is alternated rather than fixed. A fixed TCP-first draw
-// failed twenty times in a row on a CI runner, which is what the allocator
-// handing out a sequential run inside one UDP exclusion block looks like:
-// every redraw lands in the same place. The two protocols allocate from
-// different state, so letting each take a turn means a block that swallows
-// one side's run does not swallow the other's.
+// The restart tests let go of the port and take it back many times, so it
+// must not be one the kernel hands out. A port drawn from :0 is: any
+// socket on the machine that asks for an ephemeral port, in this package
+// or in one tested beside it, can be given it between two rounds, and the
+// next bind fails on an address the server did release. The range here is
+// below the ephemeral range of every system CI runs on.
+//
+// Windows keeps per-protocol exclusion ranges, so a port one transport
+// may bind is not necessarily one the other may. Both are tried, and the
+// draw is random so that a redraw leaves an excluded block.
 func dualStackFreeAddr(t *testing.T) string {
 	t.Helper()
-	const attempts = 64
+	const (
+		attempts  = 64
+		firstPort = 10240
+		endPort   = 15000
+	)
 	var err error
-	for attempt := range attempts {
-		var addr string
-		if attempt%2 == 0 {
-			var ln net.Listener
-			if ln, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
-				continue
-			}
-			addr = ln.Addr().String()
-			var pc net.PacketConn
-			pc, err = net.ListenPacket("udp", addr)
-			_ = ln.Close()
-			if err != nil {
-				continue
-			}
-			_ = pc.Close()
-		} else {
-			var pc net.PacketConn
-			if pc, err = net.ListenPacket("udp", "127.0.0.1:0"); err != nil {
-				continue
-			}
-			addr = pc.LocalAddr().String()
-			var ln net.Listener
-			ln, err = net.Listen("tcp", addr)
-			_ = pc.Close()
-			if err != nil {
-				continue
-			}
-			_ = ln.Close()
+	for range attempts {
+		port := firstPort + rand.IntN(endPort-firstPort) //nolint:gosec // a test port, not a secret
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		var ln net.Listener
+		if ln, err = net.Listen("tcp", addr); err != nil {
+			continue
 		}
+		var pc net.PacketConn
+		pc, err = net.ListenPacket("udp", addr)
+		_ = ln.Close()
+		if err != nil {
+			continue
+		}
+		_ = pc.Close()
 		return addr
 	}
 	t.Fatalf("no loopback port both transports would accept in %d attempts: %v", attempts, err)
@@ -204,14 +196,7 @@ func TestQUICListenersReleasePortsBeforeStopped(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe, err := net.ListenPacket("udp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			quicAddr := probe.LocalAddr().String()
-			if err := probe.Close(); err != nil {
-				t.Fatal(err)
-			}
+			quicAddr := dualStackFreeAddr(t)
 
 			for i := range 25 {
 				cfg := &config.Config{

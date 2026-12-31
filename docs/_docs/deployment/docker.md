@@ -101,6 +101,10 @@ that is the container's own loopback, so publishing 8080 reaches nothing. To
 use the API from outside, the configuration must set `api = ":8080"`, and then
 it needs the protection below.
 
+With this wildcard listener, a Prometheus scrape by Compose service name
+(`sdns:8080`) gets `403` without a token. Use the container IP instead, or
+set `bearertoken` and configure Prometheus to send it.
+
 Publish only what you actually serve. The API listener in particular is plain
 HTTP with no TLS, so a bearer token sent to it crosses the network in the clear
 and can be replayed. Keep it unpublished, or publish it to loopback only; if it

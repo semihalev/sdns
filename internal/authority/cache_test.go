@@ -22,7 +22,7 @@ func Test_Cache(t *testing.T) {
 
 	servers := &Servers{List: []*Server{a}}
 
-	_, err := nscache.Get(key)
+	_, err := nscache.Get(key, "")
 	if err == nil {
 		t.Errorf("expected an error, got nil")
 	}
@@ -32,7 +32,7 @@ func Test_Cache(t *testing.T) {
 
 	nscache.Set(key, nil, servers, time.Hour)
 
-	_, err = nscache.Get(key)
+	_, err = nscache.Get(key, "")
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -40,7 +40,7 @@ func Test_Cache(t *testing.T) {
 	nscache.now = func() time.Time {
 		return time.Now().Add(30 * time.Minute)
 	}
-	_, err = nscache.Get(key)
+	_, err = nscache.Get(key, "")
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -48,7 +48,7 @@ func Test_Cache(t *testing.T) {
 	nscache.now = func() time.Time {
 		return time.Now().Add(2 * time.Hour)
 	}
-	_, err = nscache.Get(key)
+	_, err = nscache.Get(key, "")
 	if err == nil {
 		t.Errorf("expected an error, got nil")
 	}
@@ -56,7 +56,7 @@ func Test_Cache(t *testing.T) {
 		t.Errorf("'cache expired' = %v, want %v", "cache expired", err.Error())
 	}
 
-	_, err = nscache.Get(key)
+	_, err = nscache.Get(key, "")
 	if err == nil {
 		t.Errorf("expected an error, got nil")
 	}
@@ -91,30 +91,30 @@ func Test_CacheSetTTL(t *testing.T) {
 	// A 4s delegation is valid at 3s and expired by 5s, proving it was NOT
 	// inflated to the old one-hour floor.
 	nscache.now = func() time.Time { return base.Add(3 * time.Second) }
-	if _, err := nscache.Get(short); err != nil {
+	if _, err := nscache.Get(short, ""); err != nil {
 		t.Fatalf("4s delegation should be valid at 3s: %v", err)
 	}
 	nscache.now = func() time.Time { return base.Add(5 * time.Second) }
-	if _, err := nscache.Get(short); err == nil {
+	if _, err := nscache.Get(short, ""); err == nil {
 		t.Fatal("4s delegation must be expired by 5s (old code floored it to 1h)")
 	}
 
 	// 24h TTL is capped to 12h: valid at 11h, expired by 13h.
 	nscache.now = func() time.Time { return base.Add(11 * time.Hour) }
-	if _, err := nscache.Get(capped); err != nil {
+	if _, err := nscache.Get(capped, ""); err != nil {
 		t.Fatalf("24h TTL should be capped to 12h and valid at 11h: %v", err)
 	}
 	nscache.now = func() time.Time { return base.Add(13 * time.Hour) }
-	if _, err := nscache.Get(capped); err == nil {
+	if _, err := nscache.Get(capped, ""); err == nil {
 		t.Fatal("24h TTL capped to 12h must be expired by 13h")
 	}
 
 	// Non-positive TTLs are never cached.
 	nscache.now = func() time.Time { return base }
-	if _, err := nscache.Get(zero); err == nil {
+	if _, err := nscache.Get(zero, ""); err == nil {
 		t.Fatal("zero-TTL delegation must not be cached")
 	}
-	if _, err := nscache.Get(neg); err == nil {
+	if _, err := nscache.Get(neg, ""); err == nil {
 		t.Fatal("negative-TTL delegation must not be cached")
 	}
 }
@@ -144,7 +144,7 @@ func Test_CacheSetUntil(t *testing.T) {
 	nscache.SetUntil(capped, nil, servers, lease.Until(base.Add(24*time.Hour)))
 
 	// The absolute deadline is stored exactly as supplied.
-	d, err := nscache.Get(exact)
+	d, err := nscache.Get(exact, "")
 	if err != nil {
 		t.Fatalf("SetUntil entry should be cached: %v", err)
 	}
@@ -154,25 +154,25 @@ func Test_CacheSetUntil(t *testing.T) {
 
 	// Valid strictly before the deadline, expired exactly at it.
 	nscache.now = func() time.Time { return deadline.Add(-time.Nanosecond) }
-	if _, err := nscache.Get(exact); err != nil {
+	if _, err := nscache.Get(exact, ""); err != nil {
 		t.Fatalf("entry should be valid just before its deadline: %v", err)
 	}
 	nscache.now = func() time.Time { return deadline }
-	if _, err := nscache.Get(exact); err == nil {
+	if _, err := nscache.Get(exact, ""); err == nil {
 		t.Fatal("entry must be expired exactly at its deadline")
 	}
 
 	// Past and now-equal deadlines are never cached.
 	nscache.now = func() time.Time { return base }
-	if _, err := nscache.Get(past); err == nil {
+	if _, err := nscache.Get(past, ""); err == nil {
 		t.Fatal("past deadline must not be cached")
 	}
-	if _, err := nscache.Get(atNow); err == nil {
+	if _, err := nscache.Get(atNow, ""); err == nil {
 		t.Fatal("deadline equal to now must not be cached")
 	}
 
 	// A deadline beyond the ceiling is capped to now+12h.
-	d, err = nscache.Get(capped)
+	d, err = nscache.Get(capped, "")
 	if err != nil {
 		t.Fatalf("capped entry should be cached: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestSetUntilIfAbsent(t *testing.T) {
 
 	t.Run("absent slot accepts the provisional", func(t *testing.T) {
 		nscache.SetUntilIfAbsent(key, nil, provisional, lease.Until(time.Now().Add(time.Minute)))
-		d, err := nscache.Get(key)
+		d, err := nscache.Get(key, "")
 		if err != nil {
 			t.Fatalf("provisional not stored: %v", err)
 		}
@@ -219,7 +219,7 @@ func TestSetUntilIfAbsent(t *testing.T) {
 			<-done
 		}
 
-		d, err := nscache.Get(key)
+		d, err := nscache.Get(key, "")
 		if err != nil {
 			t.Fatalf("lease vanished: %v", err)
 		}
@@ -235,7 +235,7 @@ func TestSetUntilIfAbsent(t *testing.T) {
 		nscache.now = time.Now
 
 		nscache.SetUntilIfAbsent(key, nil, provisional, lease.Until(time.Now().Add(time.Minute)))
-		d, err := nscache.Get(key)
+		d, err := nscache.Get(key, "")
 		if err != nil {
 			t.Fatalf("expired slot not replaced: %v", err)
 		}
@@ -243,6 +243,32 @@ func TestSetUntilIfAbsent(t *testing.T) {
 			t.Fatal("the expired lease survived the provisional writer")
 		}
 	})
+}
+
+// TestDelegationBelongsToItsZone: an entry is found only for the zone it was
+// stored for, whichever case the zone is spelled in, and a provisional store
+// for another zone replaces it instead of returning it.
+func TestDelegationBelongsToItsZone(t *testing.T) {
+	nscache := NewCache()
+	const key = uint64(0x1234)
+	one := &Servers{Zone: "one.example.", List: []*Server{NewServer("192.0.2.1:53", IPv4)}}
+	two := &Servers{Zone: "two.example.", List: []*Server{NewServer("192.0.2.2:53", IPv4)}}
+
+	nscache.SetUntil(key, nil, one, lease.Until(time.Now().Add(time.Hour)))
+	if d, err := nscache.Get(key, "two.example."); err != cache.ErrCacheNotFound || d != nil {
+		t.Fatalf("two.example. got (%v, %v), want not found", d, err)
+	}
+	if d, err := nscache.Get(key, "ONE.example."); err != nil || d.Servers != one {
+		t.Fatalf("one.example. lost its own delegation: %v", err)
+	}
+
+	live := nscache.SetUntilIfAbsent(key, nil, two, lease.Until(time.Now().Add(time.Minute)))
+	if live == nil || live.Servers != two {
+		t.Fatalf("the provisional store returned %v, want two.example.'s own delegation", live)
+	}
+	if d, err := nscache.Get(key, "two.example."); err != nil || d != live {
+		t.Fatalf("two.example.'s delegation was not stored: %v", err)
+	}
 }
 
 // Prune removes a delegation once its lease has run out and its expiry
@@ -263,7 +289,7 @@ func TestPruneRemovesExpiredDelegations(t *testing.T) {
 	// Buckets are 12h/256, about 169 s wide: both short leases have run
 	// out and their buckets have passed by 400 s.
 	cur = base.Add(400 * time.Second)
-	if _, err := nscache.Get(1); err == nil {
+	if _, err := nscache.Get(1, ""); err == nil {
 		t.Fatal("the 10 s delegation is live at 400 s")
 	}
 	if n := nscache.Len(); n != 3 {
@@ -272,7 +298,7 @@ func TestPruneRemovesExpiredDelegations(t *testing.T) {
 	if removed := nscache.Prune(); removed != 2 {
 		t.Fatalf("pruned %d, want the 2 expired", removed)
 	}
-	if _, err := nscache.Get(3); err != nil {
+	if _, err := nscache.Get(3, ""); err != nil {
 		t.Fatalf("the live delegation: %v", err)
 	}
 	cur = base.Add(time.Hour + 400*time.Second)
@@ -293,7 +319,7 @@ func TestDelegationGrantedAndRenew(t *testing.T) {
 	const key = uint64(0x5151)
 
 	nscache.SetUntil(key, nil, servers, lease.Until(base.Add(24*time.Hour)))
-	old, err := nscache.Get(key)
+	old, err := nscache.Get(key, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +347,7 @@ func TestDelegationGrantedAndRenew(t *testing.T) {
 	if !nscache.Renew(key, old, nil, renewed, lease.Until(later.Add(2*time.Hour))) {
 		t.Fatal("Renew refused the entry it set out from")
 	}
-	cur, err := nscache.Get(key)
+	cur, err := nscache.Get(key, "")
 	if err != nil || cur.Servers != renewed {
 		t.Fatalf("renewed entry not stored: %v", err)
 	}
@@ -341,12 +367,12 @@ func TestDelegationGrantedAndRenew(t *testing.T) {
 	if nscache.Renew(key, cur, nil, servers, lease.Until(later.Add(time.Hour))) {
 		t.Fatal("Renew brought back a removed entry")
 	}
-	if _, err := nscache.Get(key); err == nil {
+	if _, err := nscache.Get(key, ""); err == nil {
 		t.Fatal("removed entry is cached again")
 	}
 	// A past lease renews nothing.
 	nscache.SetUntil(key, nil, servers, lease.Until(later.Add(time.Hour)))
-	cur, _ = nscache.Get(key)
+	cur, _ = nscache.Get(key, "")
 	if nscache.Renew(key, cur, nil, servers, lease.Until(later.Add(-time.Second))) {
 		t.Fatal("Renew stored a past lease")
 	}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -117,6 +119,7 @@ func (a *API) handler() http.Handler {
 
 	mux.Handle("GET /metrics", a.auth(a.metricsHandler.ServeHTTP))
 
+	bind, _, _ := net.SplitHostPort(a.addr)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -128,6 +131,10 @@ func (a *API) handler() http.Handler {
 		for k, v := range responseHeaders {
 			h[k] = v
 		}
+		if a.bearerToken == "" && !allowedHost(bind, r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "unrecognized host"})
+			return
+		}
 		// The root is a name a purge may be asked for, and "." a path
 		// segment the mux cleans away before matching: carry it escaped,
 		// as a client sending %2E would, so it stays the qname.
@@ -136,6 +143,37 @@ func (a *API) handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// DNS rebinding preserves a browser's origin, so compare Host with the
+// listener, never with a fresh DNS lookup. A wildcard listener accepts
+// literal addresses and localhost, not arbitrary DNS names.
+func allowedHost(bind, authority string) bool {
+	host, _, err := net.SplitHostPort(authority)
+	if err != nil {
+		host, _, err = net.SplitHostPort(authority + ":")
+		if err != nil {
+			return false
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	bind = strings.TrimSuffix(bind, ".")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, bind) {
+		return true
+	}
+	ip, _ := netip.ParseAddr(host)
+	addr, _ := netip.ParseAddr(bind)
+	local := strings.EqualFold(host, "localhost")
+	if bind == "" || addr.IsUnspecified() {
+		return ip.IsValid() || local
+	}
+	if addr.IsLoopback() || strings.EqualFold(bind, "localhost") {
+		return ip.IsLoopback() || local
+	}
+	return ip.IsValid() && ip.Unmap() == addr.Unmap()
 }
 
 // auth lets a request through when no token is configured or when it

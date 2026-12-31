@@ -92,6 +92,14 @@ bearertoken = ""
 Serves `/metrics` in Prometheus format plus the blocklist and cache-purge
 endpoints. Set `api = ""` to disable it entirely.
 
+Without `bearertoken`, the API checks the HTTP `Host` before routing. A
+loopback listener accepts loopback IPs and `localhost`; a wildcard listener
+(`:8080`, `0.0.0.0:8080` or `[::]:8080`) accepts any IP or `localhost`.
+Otherwise use the configured address or name. The port does not matter.
+Other hosts get `403 {"error":"unrecognized host"}`. If a proxy preserves
+an external hostname, rewrite `Host` to the listener address or configure
+bearer authentication.
+
 `bearertoken`, when set, requires `Authorization: Bearer <token>` on the
 blocklist, purge and metrics routes.
 

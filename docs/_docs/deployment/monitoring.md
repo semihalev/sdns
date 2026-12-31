@@ -18,6 +18,10 @@ metrics routes require `Authorization: Bearer <token>`, and anything else gets
 `401 {"error":"unauthorized"}`. The `/debug/pprof` routes are the exception and
 are covered below.
 
+Without a token, a scrape that gets `403 {"error":"unrecognized host"}`
+needs a target matching the [API listener's Host rules]({{ '/docs/configuration/server/#http-api' | relative_url }}).
+For example, use `127.0.0.1:8080` for the default listener.
+
 | Endpoint | Method | Purpose | Answer |
 |---|---|---|---|
 | `/metrics` | GET | Prometheus exposition | text |

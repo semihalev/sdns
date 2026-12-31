@@ -61,7 +61,7 @@ func newTestAPI(t *testing.T, token string) *API {
 		middleware.Register("purgespy", func(*config.Config) middleware.Handler { return spy })
 		middleware.Setup(cfg)
 	})
-	a := New(&config.Config{BearerToken: token})
+	a := New(&config.Config{API: "127.0.0.1:8080", BearerToken: token})
 	if a.blocklist == nil {
 		t.Fatal("no blocklist in the pipeline")
 	}
@@ -70,12 +70,48 @@ func newTestAPI(t *testing.T, token string) *API {
 
 func call(h http.Handler, method, target, body string, header map[string]string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	if !req.URL.IsAbs() {
+		req.Host = "127.0.0.1:8080"
+	}
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
+}
+
+func TestAPIHost(t *testing.T) {
+	h := newTestAPI(t, "").handler()
+	for _, path := range []string{"/metrics", "/api/v1/purge/host.test/A"} {
+		origin := "http://foreign.example:8080"
+		w := call(h, "GET", origin+path, "", map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": origin})
+		if w.Code != http.StatusForbidden {
+			t.Errorf("foreign Host on %s: got %d, want 403", path, w.Code)
+		}
+	}
+	for _, tc := range []struct {
+		bind, host, token string
+		want              int
+	}{
+		{"127.0.0.1:8080", "LOCALHOST:8080", "", 200},
+		{"localhost:80", "[::1]", "", 200},
+		{"[::1]:8080", "127.0.0.1:8080", "", 200},
+		{"127.0.0.1:80", "localhost.example", "", 403},
+		{"192.0.2.1:80", "192.0.2.1", "", 200},
+		{"192.0.2.1:80", "192.0.2.2", "", 403},
+		{"api.example:80", "api.example", "", 200},
+		{":80", "192.0.2.1", "", 200},
+		{"0.0.0.0:80", "foreign.example", "", 403},
+		{"127.0.0.1:80", "proxy.example", "secret", 200},
+	} {
+		a := newTestAPI(t, tc.token)
+		a.addr = tc.bind
+		w := call(a.handler(), "GET", "http://"+tc.host+"/metrics", "", map[string]string{"Authorization": "Bearer " + tc.token})
+		if w.Code != tc.want {
+			t.Errorf("bind %s, Host %s: got %d, want %d", tc.bind, tc.host, w.Code, tc.want)
+		}
+	}
 }
 
 func TestAPICalls(t *testing.T) {
@@ -172,7 +208,7 @@ func TestCrossSiteChangesAreRefused(t *testing.T) {
 	allowed := []map[string]string{
 		nil,
 		{"Sec-Fetch-Site": "none"},
-		{"Sec-Fetch-Site": "same-origin", "Origin": "http://example.com"},
+		{"Sec-Fetch-Site": "same-origin", "Origin": "http://127.0.0.1:8080"},
 	}
 
 	changes := []struct{ method, target, body string }{

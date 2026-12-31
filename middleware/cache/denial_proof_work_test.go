@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/semihalev/sdns/internal/dnssec"
 	"github.com/semihalev/sdns/middleware"
-	"github.com/semihalev/sdns/middleware/resolver/dnssec"
 )
 
 func TestDenialProofWorkNSEC3HashBoundary(t *testing.T) {

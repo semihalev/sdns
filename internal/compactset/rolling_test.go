@@ -130,14 +130,20 @@ func TestRollingFirstRunStorage(t *testing.T) {
 				opt.RetryOwner = func(string, error) io.ReadCloser { return io.NopCloser(strings.NewReader(retained)) }
 			}
 			var calls int
-			var written, refused uint64
+			var written, refused, kept uint64
 			opt.AdmitRun = func(held, size uint64) bool {
 				keep := tc.runs[calls%len(tc.runs)] == 'R'
 				calls++
 				if tc.name == "retry" && calls == 2 && held != 0 {
 					t.Errorf("held after retry = %d, want 0", held)
 				}
-				if !keep {
+				// Nothing is refused or released here, so held is every run so far.
+				if tc.runs == "RR" && held != kept {
+					t.Errorf("held = %d, want %d", held, kept)
+				}
+				if keep {
+					kept += size
+				} else {
 					refused += size
 				}
 				return keep

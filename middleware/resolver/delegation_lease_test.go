@@ -40,7 +40,7 @@ func TestProvisionalStoreDoesNotClobberDelegationLease(t *testing.T) {
 		t.Fatalf("resolveV4Host: %v", err)
 	}
 
-	d, err := r.delegations.Get(key)
+	d, err := r.delegations.Get(key, "lease.example.")
 	if err != nil {
 		t.Fatalf("delegation vanished: %v", err)
 	}
