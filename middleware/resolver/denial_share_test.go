@@ -56,6 +56,11 @@ func newDenialHarness(t *testing.T, localRoot, nsec3, rfc8198 bool) *denialHarne
 	cfg := net.Config()
 	cfg.CacheSize = 1024
 	cfg.RFC8198 = &rfc8198
+	// One address per server, so a question reaches the zone as one query.
+	// With both families the resolver races two, and the loser may be
+	// counted after the answer is back, which looks like the zone being
+	// asked again.
+	cfg.IPv6Access = false
 	handler := net.handlerWithConfig(cfg)
 	if localRoot {
 		z, err := roottest.BuildZone(localroot.ComputeDigest, []string{
