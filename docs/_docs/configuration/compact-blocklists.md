@@ -104,8 +104,9 @@ twice as long each time, up to an hour.
 
 Feeds are downloaded over HTTP/1.1. A slow download may continue while at least
 128 KiB of uncompressed list arrive per second; sdns waits at most 30 seconds
-for more data. It refuses a response without a `Content-Length`, chunked
-encoding or gzip, because a broken connection would look like a complete list.
+for more data. It refuses a response without a `Content-Length` or chunked
+encoding, also with gzip, because a broken connection could look like a
+complete list.
 
 The [blocking rules]({{ '/docs/configuration/access-control/' | relative_url }}#blocking-names)
 still apply. Configured rules and manual API edits are separate from the feed

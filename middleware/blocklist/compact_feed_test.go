@@ -63,17 +63,14 @@ func TestCompactFeedEmptyGzip(t *testing.T) {
 	if err := gzip.NewWriter(&compressed).Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, framing := range []string{"length", "chunked", "close"} {
+	for _, framing := range []string{"length", "chunked"} {
 		t.Run(framing, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Encoding", "gzip")
 				w.Header().Set("Connection", "close")
 				// net/http sets Content-Length for a small buffered response.
-				switch framing {
-				case "chunked":
+				if framing == "chunked" {
 					w.Header().Set("Transfer-Encoding", "chunked")
-				case "close":
-					w.Header().Set("Transfer-Encoding", "identity")
 				}
 				_, _ = w.Write(compressed.Bytes())
 			}))
@@ -92,12 +89,19 @@ func TestCompactFeedEmptyGzip(t *testing.T) {
 
 func TestCompactFeedFraming(t *testing.T) {
 	const partial = "partial.test\n"
-	var compressed bytes.Buffer
-	z := gzip.NewWriter(&compressed)
-	_, _ = io.WriteString(z, partial)
-	if err := z.Close(); err != nil {
-		t.Fatal(err)
+	member := func(rows string) string {
+		var compressed bytes.Buffer
+		z := gzip.NewWriter(&compressed)
+		_, _ = io.WriteString(z, rows)
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return compressed.String()
 	}
+	first := member(partial)
+	full := first + member("rest.test\n")
+	const encoded = "Content-Encoding: gzip\r\n"
+	length := func(n int) string { return fmt.Sprintf("Content-Length: %d\r\n", n) }
 	const modified = "Wed, 21 Oct 2015 07:28:00 GMT"
 	for _, tc := range []struct {
 		name, header, data, wantErr string
@@ -105,9 +109,13 @@ func TestCompactFeedFraming(t *testing.T) {
 		{"short", "Content-Length: 100\r\n", partial, "unexpected EOF"},
 		{"chunked", "Transfer-Encoding: chunked\r\n", fmt.Sprintf("%x\r\n%s\r\n", len(partial), partial), "unexpected EOF"},
 		{"close", "", partial, "no Content-Length"},
-		{"cut gzip", "Content-Encoding: gzip\r\n", compressed.String()[:compressed.Len()-1], "unexpected EOF"},
-		{"no gzip data", "Content-Encoding: gzip\r\n", "", "unexpected EOF"},
-		{"complete gzip", "Content-Encoding: gzip\r\n", compressed.String(), ""},
+		// The connection breaks between two gzip members.
+		{"close after gzip member", encoded, first, "no Content-Length"},
+		{"short after gzip member", encoded + length(len(full)), first, "unexpected EOF"},
+		{"chunked after gzip member", encoded + "Transfer-Encoding: chunked\r\n", fmt.Sprintf("%x\r\n%s\r\n", len(first), first), "unexpected EOF"},
+		{"cut gzip member", encoded + length(len(full)-1), full[:len(full)-1], "unexpected EOF"},
+		{"no gzip data", encoded + length(len(full)), "", "unexpected EOF"},
+		{"complete gzip", encoded + length(len(full)), full, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var updating atomic.Bool
@@ -137,7 +145,7 @@ func TestCompactFeedFraming(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				rollingExpect(t, b, true, "partial.test")
+				rollingExpect(t, b, true, "partial.test", "rest.test")
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {

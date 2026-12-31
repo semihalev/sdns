@@ -232,7 +232,7 @@ func requestCompactSource(ctx context.Context, uri string, meta compactRollingSo
 	if meta.LastModified != "" {
 		request.Header.Set("If-Modified-Since", meta.LastModified)
 	}
-	// Transparent decoding hides Content-Length on close-delimited connections.
+	// Transparent decoding hides the Content-Length needed to detect a cut-off response.
 	request.Header.Set("Accept-Encoding", "gzip")
 	response, body, err := doCompactFeedRequest(compactHTTPClient, request)
 	if err != nil {
@@ -243,7 +243,6 @@ func requestCompactSource(ctx context.Context, uri string, meta compactRollingSo
 	conditional := response.Request != nil && (response.Request.Header.Get("If-None-Match") != "" ||
 		response.Request.Header.Get("If-Modified-Since") != "")
 	compressed := strings.EqualFold(response.Header.Get("Content-Encoding"), "gzip")
-	framed := response.ContentLength >= 0 || len(response.TransferEncoding) != 0
 	switch {
 	case response.StatusCode == http.StatusNotModified && conditional:
 		if tag != "" {
@@ -259,11 +258,12 @@ func requestCompactSource(ctx context.Context, uri string, meta compactRollingSo
 		err = fmt.Errorf("unexpected status %d", response.StatusCode)
 	case !compressed && response.ContentLength > maxBlocklistBytes:
 		err = fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
-	case !compressed && !framed:
-		err = errors.New("cannot detect a truncated blocklist: response has no Content-Length, chunked encoding or gzip trailer")
+	case response.ContentLength < 0 && len(response.TransferEncoding) == 0:
+		// A gzip trailer only ends one member; the connection may have broken before the next.
+		err = errors.New("cannot detect a truncated blocklist: response has no Content-Length or chunked encoding")
 	default:
 		if compressed {
-			body.body = &compactGzipBody{ReadCloser: body.body, framed: framed}
+			body.body = &compactGzipBody{ReadCloser: body.body}
 		}
 		meta.ETag, meta.LastModified = tag, modified
 		return body, meta, nil
@@ -364,16 +364,11 @@ type compactFeedHTTPBody struct {
 type compactGzipBody struct {
 	io.ReadCloser
 	reader *gzip.Reader
-	framed bool
 }
 
 func (b *compactGzipBody) Read(p []byte) (int, error) {
 	if b.reader == nil {
 		reader, err := gzip.NewReader(b.ReadCloser)
-		if err == io.EOF && !b.framed {
-			// The connection was lost before the first gzip member.
-			err = io.ErrUnexpectedEOF
-		}
 		if err != nil {
 			return 0, err
 		}
