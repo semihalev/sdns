@@ -1,9 +1,12 @@
 package blocklist
 
 import (
+	"bufio"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +18,21 @@ import (
 const (
 	testDomain = "www.google.com"
 )
+
+// Drive map-mode startup without scheduling New's background refresh.
+func mapFixture(cfg *config.Config) *BlockList {
+	b := &BlockList{cfg: cfg, m: map[string]bool{}, wild: map[string]bool{}, w: map[string]bool{}}
+	b.loadInitial()
+	return b
+}
+
+func checkNoUnfinishedFiles(t *testing.T, root string) {
+	t.Helper()
+	files, err := os.ReadDir(filepath.Join(root, unfinishedDir))
+	if !os.IsNotExist(err) && (err != nil || len(files) != 0) {
+		t.Fatalf("unfinished files %v, error %v", files, err)
+	}
+}
 
 func Test_UpdateBlocklists(t *testing.T) {
 	logger := zlog.NewStructured()
@@ -47,13 +65,20 @@ func Test_UpdateBlocklists(t *testing.T) {
 	}))
 	defer broken.Close()
 
-	cfg.BlockLists = []string{list.URL, broken.URL}
+	var malformed atomic.Int32
+	longRow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		malformed.Add(1)
+		_, _ = io.WriteString(w, strings.Repeat("x", bufio.MaxScanTokenSize+1)+"\n")
+	}))
+	defer longRow.Close()
 
-	b := New(cfg)
+	cfg.BlockLists = []string{longRow.URL, list.URL, broken.URL}
+	b := mapFixture(cfg)
+	userFile := filepath.Join(cfg.BlockListDir, "mine.1.tmp")
+	if err := os.WriteFile(userFile, []byte("mine.test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	// New only schedules a refresh for later, so fetch here: without this
-	// the test reads an empty directory and asserts that reading nothing
-	// succeeds. The counters prove both sources were actually contacted.
 	b.fetchBlocklist()
 	if got := served.Load(); got != 1 {
 		t.Fatalf("the working list was requested %d times, want once", got)
@@ -61,9 +86,8 @@ func Test_UpdateBlocklists(t *testing.T) {
 	if got := failed.Load(); got != 1 {
 		t.Fatalf("the failing list was requested %d times, want once", got)
 	}
-
-	if err := b.readBlocklists(false); err != nil {
-		t.Fatalf("read blocklists: %v", err)
+	if got := malformed.Load(); got != 1 {
+		t.Fatalf("the malformed list was requested %d times, want once", got)
 	}
 
 	// The entries from the source that worked are in place, and the source
@@ -73,6 +97,34 @@ func Test_UpdateBlocklists(t *testing.T) {
 			t.Errorf("%s was served by the working list but is not blocked", blocked)
 		}
 	}
+	checkNoUnfinishedFiles(t, cfg.BlockListDir)
+	if err := b.readBlocklists(); err != nil {
+		t.Fatalf("read blocklists: %v", err)
+	}
+	if data, err := os.ReadFile(userFile); err != nil || string(data) != "mine.test" || !b.Exists("mine.test") { //nolint:gosec // G304 - test temp file
+		t.Fatalf("user list not retained and loaded: %q, error %v", data, err)
+	}
+}
+
+func TestBlockListPersistLocal(t *testing.T) {
+	dir := t.TempDir()
+	b := mapFixture(&config.Config{BlockListDir: dir})
+	if !b.Set("api.test") {
+		t.Fatal("API add refused")
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "local")); err != nil || !strings.Contains(string(data), "\napi.test.\n") { //nolint:gosec // G304 - test temp file
+		t.Fatalf("saved list %q, error %v", data, err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if f.Name() != "local" && f.Name() != unfinishedDir {
+			t.Errorf("unexpected file %q", f.Name())
+		}
+	}
+	checkNoUnfinishedFiles(t, dir)
 }
 
 // TestFileNameForHost pins that a host is turned into something every

@@ -123,9 +123,9 @@ nullroute   = "0.0.0.0"
 nullroutev6 = "::0"
 ```
 
-With the default backend, `blocklists` are downloaded once at startup into
-`blacklists` under `directory`; there is no periodic refresh. Restart sdns to
-fetch newer copies, or enable [compact blocklists]({{ '/docs/configuration/compact-blocklists/' | relative_url }}).
+With the default backend, `blocklists` are downloaded once at startup; there is
+no periodic refresh. Restart sdns to fetch newer copies, or enable
+[compact blocklists]({{ '/docs/configuration/compact-blocklists/' | relative_url }}).
 `blocklist` is a manual list in the configuration file;
 `whitelist` wins over both. It exempts names from this blocklist only: RPZ
 policy still applies to a whitelisted name. A blocked A query answers
@@ -145,8 +145,12 @@ shadow mode that counts what enforcement *would* do, use
 [Response Policy Zones]({{ '/docs/features/rpz/' | relative_url }}) instead.
 RPZ runs after the blocklist in the chain and is the richer of the two.
 
-`blocklistdir` is deprecated; the directory is created under `directory`
-automatically.
+`blocklistdir` is deprecated; the directory `blacklists` is created under
+`directory` automatically. sdns loads every list you put there, whatever its
+name, and saves API edits in the file `local`. Its subfolder `.sdns-tmp` is
+reserved for unfinished downloads and saves and is emptied at startup. A `*.tmp`
+file outside it may be an unfinished download of sdns 1.9.4 or older; sdns no
+longer deletes such files, so remove it if it is not yours.
 
 ## Local answers from a hosts file
 

@@ -662,11 +662,9 @@ func (b *BlockList) snapshotLocked() blockSnapshot {
 	return s
 }
 
-// persist writes the snapshot to <BlockListDir>/local via a
-// temp-file + atomic rename. saveMu serializes concurrent writers
-// so the rename is the linearisation point, the on-disk file
-// always matches *some* in-memory state, never a half-written
-// intermediate.
+// persist writes the snapshot in .sdns-tmp, then atomically renames it
+// to <BlockListDir>/local. saveMu serializes writers so readers always
+// see a complete snapshot.
 //
 // Snapshots are taken in a total order under mu, but persist() is
 // called after mu is released and only serialized by saveMu, so two
@@ -692,9 +690,14 @@ func (b *BlockList) persist(s blockSnapshot) {
 	}
 
 	path := filepath.Join(b.cfg.BlockListDir, "local")
-	tmp, err := os.CreateTemp(b.cfg.BlockListDir, "local.tmp.*")
+	dir, err := b.ensureUnfinishedDir()
 	if err != nil {
-		zlog.Warn("Blocklist persist failed: create temp", "dir", b.cfg.BlockListDir, "error", err.Error())
+		zlog.Warn("Blocklist persist failed: create temp directory", "dir", b.cfg.BlockListDir, "error", err.Error())
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "local.tmp.*")
+	if err != nil {
+		zlog.Warn("Blocklist persist failed: create temp", "dir", dir, "error", err.Error())
 		return
 	}
 	tmpName := tmp.Name()

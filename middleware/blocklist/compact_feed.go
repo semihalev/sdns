@@ -700,10 +700,6 @@ func walkCompactFeedLocal(ctx context.Context, dir, state string, l *compactFeed
 	var walk func(string, os.FileInfo) error
 	walk = func(path string, info os.FileInfo) error {
 		if !info.IsDir() {
-			// Left by an interrupted download or save in map mode.
-			if unfinishedList(root, path, info) {
-				return nil
-			}
 			target := path
 			if info.Mode()&os.ModeSymlink != 0 {
 				var err error
@@ -746,6 +742,10 @@ func walkCompactFeedLocal(ctx context.Context, dir, state string, l *compactFeed
 		for _, name := range names {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			// Unfinished downloads and saves of map mode.
+			if name == unfinishedDir && path == root {
+				continue
 			}
 			cost := len(path) + 1 + compactFeedKeyCost(name)
 			if err := l.reserve(cost); err != nil {

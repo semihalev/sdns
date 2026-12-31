@@ -1863,15 +1863,24 @@ func TestCompactDiffInTightWorkspace(t *testing.T) {
 func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 	for _, compact := range []bool{true, false} {
 		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
-			cfg := compactConfig(t)
+			var cfg *config.Config
+			if compact {
+				cfg = compactConfig(t)
+			} else {
+				cfg = &config.Config{BlockListDir: t.TempDir()}
+			}
 			writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
-			if err := os.Mkdir(filepath.Join(cfg.BlockListDir, "sub"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(cfg.BlockListDir, "sub", unfinishedDir), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			for name, rule := range map[string]string{
-				"local.tmp.123": "save.test", "mine.1.tmp": "mine.test", "my list-0123456789ab.1.tmp": "spaced.test",
+			rules := map[string]string{
+				"local.tmp.123":               "save.test",
+				"mine.1.tmp":                  "mine.test",
+				"list-0123456789ab.1.tmp":     "list.test",
 				"sub/list-0123456789ab.1.tmp": "sub.test",
-			} {
+				"sub/.sdns-tmp/x":             "nested.test",
+			}
+			for name, rule := range rules {
 				if err := os.WriteFile(filepath.Join(cfg.BlockListDir, name), []byte(rule), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -1881,18 +1890,35 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 			}))
 			defer feed.Close()
 			// A process that stops here leaves the download behind.
-			(&BlockList{cfg: &config.Config{BlockListDir: cfg.BlockListDir, BlockLists: []string{feed.URL}}}).fetchBlocklist()
-			if files, err := os.ReadDir(cfg.BlockListDir); err != nil || len(files) != 6 {
-				t.Fatalf("list directory %v, error %v; want the download beside five entries", files, err)
+			download, err := (&BlockList{cfg: cfg}).downloadBlocklist(feed.URL, fileNameForHost("feed.test")+".1.tmp")
+			if err != nil {
+				t.Fatal(err)
 			}
-			b := &BlockList{cfg: cfg, m: map[string]bool{}, wild: map[string]bool{}, w: map[string]bool{}}
+			dir := filepath.Join(cfg.BlockListDir, unfinishedDir)
+			if filepath.Dir(download) != dir {
+				t.Fatalf("download %q outside %q", download, dir)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "local.tmp.1"), []byte("partial.test"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			check := func(b *BlockList) {
+				t.Helper()
+				rollingExpect(t, b, true, "local.test")
+				rollingExpect(t, b, false, "shop.test", "partial.test")
+				for name, rule := range rules {
+					rollingExpect(t, b, true, rule)
+					if data, err := os.ReadFile(filepath.Join(cfg.BlockListDir, name)); err != nil || string(data) != rule { //nolint:gosec // G304 - test temp file
+						t.Errorf("%s: got %q, error %v; want %q", name, data, err, rule)
+					}
+				}
+			}
 			if compact {
-				b = compactFixture(t, cfg)
+				check(compactFixture(t, cfg))
 			} else {
-				b.loadInitial()
+				check(mapFixture(cfg))
+				checkNoUnfinishedFiles(t, cfg.BlockListDir)
+				check(mapFixture(cfg))
 			}
-			rollingExpect(t, b, true, "local.test", "mine.test", "spaced.test", "sub.test")
-			rollingExpect(t, b, false, "shop.test", "save.test")
 		})
 	}
 }
@@ -2233,7 +2259,7 @@ func TestCompactFirstLoadRetriesAfterLocalFailure(t *testing.T) {
 		requests.Add(1)
 		_, _ = io.WriteString(w, "retry.test\n")
 	}, "/")
-	path := filepath.Join(b.cfg.BlockListDir, "local.tmp.1")
+	path := filepath.Join(b.cfg.BlockListDir, "broken")
 	if err := os.Symlink(path+".missing", path); err != nil {
 		t.Skip(err)
 	}

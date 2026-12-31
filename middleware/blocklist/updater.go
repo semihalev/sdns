@@ -3,16 +3,17 @@ package blocklist
 import (
 	"bufio"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -73,14 +74,17 @@ var (
 // stopping a runaway or hostile remote from filling disk.
 const maxBlocklistBytes = 200 << 20
 
-// unfinishedFile matches the names used while downloading (fileNameForHost)
-// or saving a list.
-var unfinishedFile = regexp.MustCompile(`^[0-9A-Za-z._-]{0,48}-[0-9a-f]{12}\.[0-9]+\.tmp$|^local\.tmp\.[0-9]+$`)
+// unfinishedDir is reserved for sdns in the list directory. It holds unfinished
+// downloads and saves, and is emptied at startup. Being inside the list
+// directory keeps the final rename of a save on one filesystem.
+const unfinishedDir = ".sdns-tmp"
 
-// unfinishedList reports a file sdns was still writing in the list directory
-// when it stopped. Its contents may be cut off, even inside a name.
-func unfinishedList(root, path string, info os.FileInfo) bool {
-	return info.Mode().IsRegular() && filepath.Dir(path) == filepath.Clean(root) && unfinishedFile.MatchString(info.Name())
+func (b *BlockList) ensureUnfinishedDir() (string, error) {
+	dir := filepath.Join(b.cfg.BlockListDir, unfinishedDir)
+	if err := os.Mkdir(dir, 0750); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	return dir, nil
 }
 
 // loadInitial applies configured whitelist/blocklist entries and
@@ -103,7 +107,12 @@ func (b *BlockList) loadInitial() {
 	}
 
 	if _, err := os.Stat(b.cfg.BlockListDir); err == nil {
-		if err := b.readBlocklists(true); err != nil {
+		dir := filepath.Join(b.cfg.BlockListDir, unfinishedDir)
+		// Read-only list directories can still serve local rules.
+		if err := os.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+			zlog.Warn("Unfinished blocklist cleanup failed", "dir", dir, "error", err.Error())
+		}
+		if err := b.readBlocklists(); err != nil {
 			zlog.Warn("Read local blocklists failed", "dir", b.cfg.BlockListDir, "error", err.Error())
 		}
 	}
@@ -124,28 +133,27 @@ func (b *BlockList) refreshRemote() {
 
 	b.fetchBlocklist()
 
-	if err := b.readBlocklists(false); err != nil {
+	if err := b.readBlocklists(); err != nil {
 		zlog.Error("Read blocklists after refresh failed", "dir", b.cfg.BlockListDir, "error", err.Error())
 	}
 }
 
-func (b *BlockList) downloadBlocklist(uri, name string) (err error) {
-	filePath := filepath.Join(b.cfg.BlockListDir, name)
+func (b *BlockList) downloadBlocklist(uri, name string) (path string, err error) {
+	dir, err := b.ensureUnfinishedDir()
+	if err != nil {
+		return "", err
+	}
+	filePath := filepath.Join(dir, name)
 
 	output, err := os.Create(filePath) //nolint:gosec // G304 - path from config, not user input
 	if err != nil {
-		return fmt.Errorf("error creating file: %w", err)
+		return "", fmt.Errorf("error creating file: %w", err)
 	}
 
-	// If this function returns an error, drop the partial file, it
-	// otherwise lingers in the blocklist directory until the next
-	// successful download of the same (host, count) and, critically,
-	// is parsed by readBlocklists() in the meantime so truncated or
-	// oversize content would still feed into the active blocklist.
+	// Only hand complete downloads to the parser.
 	defer func() {
-		closeErr := output.Close()
-		if closeErr != nil {
-			zlog.Warn("Blocklist file close failed", "name", name, "error", closeErr.Error())
+		if closeErr := output.Close(); closeErr != nil && err == nil {
+			path, err = "", fmt.Errorf("error closing file: %w", closeErr)
 		}
 		if err != nil {
 			if rmErr := os.Remove(filePath); rmErr != nil && !os.IsNotExist(rmErr) {
@@ -156,13 +164,13 @@ func (b *BlockList) downloadBlocklist(uri, name string) (err error) {
 
 	response, err := httpClient.Get(uri)
 	if err != nil {
-		return fmt.Errorf("error downloading source: %w", err)
+		return "", fmt.Errorf("error downloading source: %w", err)
 	}
 	defer response.Body.Close()
 
 	// Check response status
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", response.StatusCode)
+		return "", fmt.Errorf("unexpected status code: %d", response.StatusCode)
 	}
 
 	// Cap the download so a runaway or malicious remote can't fill
@@ -171,13 +179,13 @@ func (b *BlockList) downloadBlocklist(uri, name string) (err error) {
 	// silently truncating.
 	n, err := io.Copy(output, io.LimitReader(response.Body, maxBlocklistBytes+1))
 	if err != nil {
-		return fmt.Errorf("error copying output: %w", err)
+		return "", fmt.Errorf("error copying output: %w", err)
 	}
 	if n > maxBlocklistBytes {
-		return fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
+		return "", fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
 	}
 
-	return nil
+	return filePath, nil
 }
 
 // fileNameForHost makes a URL host safe to use as a file name, and keeps
@@ -219,8 +227,9 @@ func sanitizeHostLabel(host string) string {
 
 func (b *BlockList) fetchBlocklist() {
 	var wg sync.WaitGroup
+	downloads := make([]string, len(b.cfg.BlockLists))
 
-	for _, uri := range b.cfg.BlockLists {
+	for i, uri := range b.cfg.BlockLists {
 		u, err := url.Parse(uri)
 		if err != nil {
 			zlog.Error("Invalid blocklist URL", "uri", uri, "error", err.Error())
@@ -238,20 +247,34 @@ func (b *BlockList) fetchBlocklist() {
 		fileName := fmt.Sprintf("%s.%d.tmp", fileNameForHost(host), count)
 
 		wg.Add(1)
-		go func(uri string, name string) {
+		go func() {
 			defer wg.Done()
 
 			zlog.Info("Fetching blacklist", "uri", uri)
-			if err := b.downloadBlocklist(uri, name); err != nil {
+			path, err := b.downloadBlocklist(uri, fileName)
+			if err != nil {
 				zlog.Error("Fetching blacklist", "uri", uri, "error", err.Error())
+				return
 			}
-		}(uri, fileName)
+			downloads[i] = path
+		}()
 	}
 
 	wg.Wait()
+	for _, path := range downloads {
+		if path == "" {
+			continue
+		}
+		if err := b.readBlocklist(path); err != nil {
+			zlog.Error("Read downloaded blocklist failed", "path", path, "error", err.Error())
+		}
+		if err := os.Remove(path); err != nil {
+			zlog.Warn("Downloaded blocklist cleanup failed", "path", path, "error", err.Error())
+		}
+	}
 }
 
-func (b *BlockList) readBlocklists(startup bool) error {
+func (b *BlockList) readBlocklists() error {
 	zlog.Info("Loading blocked domains...", "path", b.cfg.BlockListDir)
 
 	if _, err := os.Stat(b.cfg.BlockListDir); os.IsNotExist(err) {
@@ -259,6 +282,7 @@ func (b *BlockList) readBlocklists(startup bool) error {
 		return nil
 	}
 
+	unfinished := filepath.Join(b.cfg.BlockListDir, unfinishedDir)
 	err := filepath.Walk(b.cfg.BlockListDir, func(path string, f os.FileInfo, walkErr error) error {
 		// When Walk reports an error (unreadable dir, concurrent
 		// removal, permission flip), f may be nil. Log and skip
@@ -271,30 +295,16 @@ func (b *BlockList) readBlocklists(startup bool) error {
 		if f == nil {
 			return nil
 		}
-		if !f.IsDir() {
-			if startup && unfinishedList(b.cfg.BlockListDir, path, f) {
-				zlog.Warn("Discarding unfinished blocklist file", "path", path)
-				_ = os.Remove(path) //nolint:gosec // G122 - trusted local temp files, not user-controlled symlinks
-				return nil
+		if path == unfinished {
+			if f.IsDir() {
+				return filepath.SkipDir
 			}
-			file, err := os.Open(path) //nolint:gosec // G304 - path from walk, not user input
-			if err != nil {
-				return fmt.Errorf("error opening file: %w", err)
-			}
-
-			if err = b.parseHostFile(file); err != nil {
-				_ = file.Close()
-				return fmt.Errorf("error parsing hostfile: %w", err)
-			}
-
-			_ = file.Close()
-
-			if filepath.Ext(path) == ".tmp" {
-				_ = os.Remove(path) //nolint:gosec // G122 - trusted local temp files, not user-controlled symlinks
-			}
+			return nil
 		}
-
-		return nil
+		if f.IsDir() {
+			return nil
+		}
+		return b.readBlocklist(path)
 	})
 
 	if err != nil {
@@ -303,6 +313,18 @@ func (b *BlockList) readBlocklists(startup bool) error {
 
 	zlog.Info("Blocked domains loaded", "total", b.Length())
 
+	return nil
+}
+
+func (b *BlockList) readBlocklist(path string) error {
+	file, err := os.Open(path) //nolint:gosec // G304 - local list or download
+	if err != nil {
+		return fmt.Errorf("error opening file: %w", err)
+	}
+	defer file.Close()
+	if err := b.parseHostFile(file); err != nil {
+		return fmt.Errorf("error parsing hostfile: %w", err)
+	}
 	return nil
 }
 
