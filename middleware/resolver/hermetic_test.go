@@ -24,9 +24,8 @@ import (
 // Three things about it are forced rather than chosen:
 //
 //   - The root must delegate, not answer. If the root replies authoritatively
-//     for a name, the resolver has no zone cut to descend through, never
-//     establishes a signer, and returns the data unvalidated. Only a referral
-//     makes validation happen at all.
+//     for a name, the resolver has no zone cut to descend through, and only
+//     the root's own part of the chain is ever tested.
 //   - Each zone needs its own socket. The root and the child are asked the
 //     same question, one to delegate it, the other to answer it, and a
 //     single socket could not tell those apart.

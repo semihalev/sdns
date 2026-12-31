@@ -580,6 +580,15 @@ func (r *Resolver) resolve(ctx context.Context, rs *resolveState) (*dns.Msg, err
 	}
 
 	if resp.Rcode != dns.RcodeSuccess && len(resp.Answer) == 0 && len(resp.Ns) == 0 {
+		if resp.Rcode == dns.RcodeNameError {
+			// A denial without records is still a denial: a signed zone
+			// has to prove it.
+			result, resultErr := r.authority(ctx, rs.req, resp, rs.parentDS, rs.servers.Zone)
+			if resultErr == nil {
+				r.clearResolutionZoneFailure(rs.req.Question[0], rs.servers.Zone)
+			}
+			return result, resultErr
+		}
 		// Classified here rather than up top: this is its only consumer, and
 		// the minimized paths above return without ever needing it.
 		if responseType, _ := dnsutil.ClassifyResponse(resp, time.Now()); responseType == dnsutil.TypeServerFailure {
@@ -619,6 +628,11 @@ func (r *Resolver) resolve(ctx context.Context, rs *resolveState) (*dns.Msg, err
 
 	if len(resp.Ns) > 0 {
 		return r.processAuthoritySection(ctx, rs, minReq, resp, minimized) // handle delegation or authority data
+	}
+
+	// No records at all claim NODATA, which a signed zone has to prove.
+	if _, err := r.authority(ctx, rs.req, resp, rs.parentDS, rs.servers.Zone); err != nil {
+		return nil, err
 	}
 
 	// no answer, no authority. create new msg safer, sometimes received weird responses
@@ -1345,6 +1359,16 @@ func (r *Resolver) checkDname(
 	return msg, targetCut, nil
 }
 
+// chainDS returns the DS set that zone's data is validated from. No parent
+// publishes one for the root, so there the chain starts at the trust anchors:
+// an empty set would read as an unsigned zone.
+func (r *Resolver) chainDS(ctx context.Context, zone string, parentDS []dns.RR) ([]dns.RR, error) {
+	if !r.dnssec || len(parentDS) != 0 || zone != "" && zone != rootzone {
+		return parentDS, nil
+	}
+	return r.dsRRFromRootKeys(ctx)
+}
+
 func (r *Resolver) answer(ctx context.Context, req, resp *dns.Msg, parentDS []dns.RR, zone string, extra ...bool) (*dns.Msg, error) {
 	// The internal recursion's target response is held back until
 	// after the outer DNSSEC check. Merging target records into resp
@@ -1377,6 +1401,9 @@ func (r *Resolver) answer(ctx context.Context, req, resp *dns.Msg, parentDS []dn
 		// unauthenticated data.
 		if r.dnssec && !r.hasTrustAnchors() {
 			return nil, dnssec.ErrTrustAnchorsUnavailable
+		}
+		if parentDS, err = r.chainDS(ctx, zone, parentDS); err != nil {
+			return nil, err
 		}
 		q := req.Question[0]
 
@@ -1593,6 +1620,10 @@ func (r *Resolver) authority(ctx context.Context, req, resp *dns.Msg, parentDS [
 	if !req.CheckingDisabled {
 		if r.dnssec && !r.hasTrustAnchors() {
 			return nil, dnssec.ErrTrustAnchorsUnavailable
+		}
+		var err error
+		if parentDS, err = r.chainDS(ctx, zone, parentDS); err != nil {
+			return nil, err
 		}
 		q := req.Question[0]
 
