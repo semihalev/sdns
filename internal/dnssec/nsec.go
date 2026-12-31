@@ -66,7 +66,7 @@ func VerifyNameErrorNSEC(msg *dns.Msg, nsecSet []dns.RR) error {
 	var covering *dns.NSEC
 	for _, rr := range nsecSet {
 		nsec := rr.(*dns.NSEC)
-		if nsecCovers(nsec.Header().Name, nsec.NextDomain, qname) {
+		if nsecDenies(nsec, qname) {
 			covering = nsec
 			break
 		}
@@ -90,7 +90,7 @@ func VerifyNameErrorNSEC(msg *dns.Msg, nsecSet []dns.RR) error {
 	wildcard := "*." + ce
 	for _, rr := range nsecSet {
 		nsec := rr.(*dns.NSEC)
-		if nsecCovers(nsec.Header().Name, nsec.NextDomain, wildcard) {
+		if nsecDenies(nsec, wildcard) {
 			return nil
 		}
 	}
@@ -179,6 +179,14 @@ func VerifyNODATANSEC(msg *dns.Msg, nsecSet []dns.RR) error {
 				return ErrNSECBadDelegation
 			}
 
+			// For every other type it is the other way round: at a
+			// delegation the parent's NSEC speaks only for the DS, and
+			// what else the name holds is the child's to say (RFC 6840
+			// §4.1).
+			if q.Qtype != dns.TypeDS && aggressiveDelegationBitmap(nsec.TypeBitMap) {
+				return ErrNSECBadDelegation
+			}
+
 			return nil
 		}
 	}
@@ -194,7 +202,7 @@ func VerifyNODATANSEC(msg *dns.Msg, nsecSet []dns.RR) error {
 	var covering *dns.NSEC
 	for _, rr := range nsecSet {
 		nsec := rr.(*dns.NSEC)
-		if nsecCovers(nsec.Header().Name, nsec.NextDomain, qname) {
+		if nsecDenies(nsec, qname) {
 			covering = nsec
 			break
 		}
@@ -232,6 +240,9 @@ func VerifyNODATANSEC(msg *dns.Msg, nsecSet []dns.RR) error {
 		if q.Qtype == dns.TypeDS && typesSet(nsec.TypeBitMap, dns.TypeSOA) {
 			return ErrNSECBadDelegation
 		}
+		if q.Qtype != dns.TypeDS && aggressiveDelegationBitmap(nsec.TypeBitMap) {
+			return ErrNSECBadDelegation
+		}
 		return nil
 	}
 	return ErrNSECMissingCoverage
@@ -252,9 +263,24 @@ func canonicalNameCompare(a, b string) int {
 	return dnsname.CanonicalCompare(a, b)
 }
 
-// nsecCovers reports whether an NSEC whose owner is `owner` and whose
-// NextDomain is `next` proves the non-existence of `name`. It uses
-// canonical DNS name ordering (RFC 4034 §6.1).
+// nsecDenies reports whether nsec proves that name does not exist. Its
+// interval has to cover the name, and its owner must not be a delegation or
+// a DNAME above it: the names below those also sort into the interval, but
+// they belong to the child or to the DNAME's target, and the NSEC says
+// nothing about them (RFC 6840 §4.1).
+func nsecDenies(nsec *dns.NSEC, name string) bool {
+	owner := nsec.Header().Name
+	if !nsecCovers(owner, nsec.NextDomain, name) {
+		return false
+	}
+	return !dns.IsSubDomain(owner, name) ||
+		!aggressiveDelegationBitmap(nsec.TypeBitMap) && !typesSet(nsec.TypeBitMap, dns.TypeDNAME)
+}
+
+// nsecCovers reports whether name lies in the interval of an NSEC whose
+// owner is `owner` and whose NextDomain is `next`. It uses canonical DNS
+// name ordering (RFC 4034 §6.1). For a proof that name does not exist, use
+// nsecDenies.
 func nsecCovers(owner, next, name string) bool {
 	cmpON := canonicalNameCompare(owner, next)
 	cmpNameOwner := canonicalNameCompare(name, owner)

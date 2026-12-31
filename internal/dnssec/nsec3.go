@@ -585,6 +585,11 @@ func VerifyNODATAForZoneWithWork(
 		if q.Qtype == dns.TypeDS && typesSet(types, dns.TypeSOA) {
 			return false, ErrNSECBadDelegation
 		}
+		// And at a delegation the parent's NSEC3 speaks for the DS alone
+		// (RFC 6840 §4.1), as in VerifyNODATANSEC.
+		if q.Qtype != dns.TypeDS && aggressiveDelegationBitmap(types) {
+			return false, ErrNSECBadDelegation
+		}
 		return true, nil
 	} else if err != ErrNSECMissingCoverage {
 		return false, err
@@ -638,6 +643,9 @@ func VerifyNODATAForZoneWithWork(
 	}
 	if typesSet(wildcardTypes, q.Qtype, dns.TypeCNAME) {
 		return false, ErrNSECTypeExists
+	}
+	if aggressiveDelegationBitmap(wildcardTypes) {
+		return false, ErrNSECBadDelegation
 	}
 	return !optOut, nil
 }
