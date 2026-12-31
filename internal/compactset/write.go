@@ -22,154 +22,62 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
-type rollingLayout struct {
-	id    uint16
-	count uint32
-	size  uint64
-}
-
-type rollingMeasure struct {
-	layout rollingLayout
-	prev   []byte
-}
-
-func (m *rollingMeasure) reset(id uint16) {
-	m.layout = rollingLayout{id: id, size: 4}
-	m.prev = m.prev[:0]
-}
-
-func (m *rollingMeasure) add(key []byte) error {
-	p := &m.layout
-	if p.count == math.MaxUint32 {
-		return errRolling
-	}
-	prefix := psnRecordPrefix(m.prev, key, p.count)
-	suffix := len(key) - prefix
-	p.size += uint64(psnVarintSize(prefix) + psnVarintSize(suffix) + suffix) //nolint:gosec // G115: sum of header and suffix lengths.
-	if p.count%psnBlock == 0 {
-		p.size += 4
-	}
-	if p.size > psnMaxShardLength {
-		return errRolling
-	}
-	m.prev = append(m.prev[:0], key...)
-	p.count++
-	return nil
-}
-
-func rollingLayouts(read func(func([]byte, uint64) error) error) ([]rollingLayout, int, error) {
-	var out []rollingLayout
-	var layout rollingMeasure
-	var n int
-	err := read(func(key []byte, _ uint64) error {
-		id := psnID(key)
-		if layout.layout.count == 0 || id != layout.layout.id {
-			if layout.layout.count != 0 {
-				out = append(out, layout.layout)
-			}
-			layout.reset(id)
-		}
+// rollingLayouts also counts the names read and those of them not live in base.
+func rollingLayouts(read func(func([]byte, uint64) error) error, base *Rolling) (out []pageLayout, n, added int, err error) {
+	var measure pageMeasure
+	var id uint16
+	err = read(func(key []byte, mask uint64) error {
 		if n == math.MaxInt {
 			return errRolling
 		}
+		if n == 0 || uint16(key[0]) != id {
+			if n != 0 {
+				out = append(out, measure.layout())
+			}
+			id = uint16(key[0])
+			measure.reset(id)
+		}
 		n++
-		return layout.add(key)
+		var before uint64
+		if base != nil {
+			before = base.codeMask(key)
+		}
+		if before == 0 {
+			added++
+		}
+		// Segment inputs are changes. Measure the replacement palette, not the
+		// changed bits: different previous masks may produce different results.
+		return measure.add(key, mask^before)
 	})
-	if layout.layout.count != 0 {
-		out = append(out, layout.layout)
+	if n != 0 {
+		out = append(out, measure.layout())
 	}
-	return out, n, err
-}
-
-// rollingOutput uses an explicit origin so the same shard encoding works
-// in standalone shards and embedded segment runs.
-type rollingOutput struct {
-	keys                     psnWriter
-	masks                    *bufio.Writer
-	keyHash                  xxhash.Digest
-	hashKeys                 bool
-	mask                     [8]byte
-	width                    int
-	offsets, records, owners io.OffsetWriter
-}
-
-func (w *rollingOutput) start(keys, masks *os.File, keyStart, maskStart int64, p rollingLayout, digest bool) {
-	if w.keys.offsets == nil {
-		w.keys.offsets = bufio.NewWriterSize(io.Discard, 16<<10)
-		w.keys.records = bufio.NewWriterSize(io.Discard, 64<<10)
-		w.masks = bufio.NewWriterSize(io.Discard, 16<<10)
-	}
-	w.keys.count, w.keys.prev = 0, w.keys.prev[:0]
-	w.keys.pos = 4 + uint64(psnBlockCount(p.count))*4 //nolint:gosec // G115: unsigned count yields a nonnegative block count.
-	w.offsets = *io.NewOffsetWriter(keys, keyStart)
-	w.records = *io.NewOffsetWriter(keys, keyStart+int64(w.keys.pos)) //nolint:gosec // G115: the shard size is below 4 GiB.
-	w.owners = *io.NewOffsetWriter(masks, maskStart)
-	w.keys.offsets.Reset(&w.offsets)
-	w.keys.records.Reset(&w.records)
-	w.masks.Reset(&w.owners)
-	var header [4]byte
-	le.PutUint32(header[:], p.count)
-	_, _ = w.keys.offsets.Write(header[:])
-	w.hashKeys = digest
-	if digest {
-		w.keyHash.Reset()
-	}
-}
-
-func (w *rollingOutput) add(key []byte, mask uint64) error {
-	if err := w.keys.add(key); err != nil {
-		return err
-	}
-	if w.hashKeys {
-		_, _ = w.keyHash.Write(key)
-		_, _ = w.keyHash.Write(psnNewline[:])
-	}
-	le.PutUint64(w.mask[:], mask)
-	_, err := w.masks.Write(w.mask[:w.width])
-	return err
-}
-
-func (w *rollingOutput) flush(p rollingLayout) error {
-	if w.keys.count != p.count || w.keys.pos != p.size {
-		return errRolling
-	}
-	return errors.Join(w.keys.offsets.Flush(), w.keys.records.Flush(), w.masks.Flush())
+	return out, n, added, err
 }
 
 type rollingBaseWriter struct {
-	files       *rollingFiles
-	output      rollingOutput
-	part, mask  *os.File
-	meta        rollingPartMeta
-	layout      rollingLayout
-	hashBuf     []byte
-	partHash    xxhash.Digest
-	sidecarHash xxhash.Digest
+	files    *rollingFiles
+	output   pageWriter
+	part     *os.File
+	meta     rollingPartMeta
+	hashBuf  []byte
+	partHash xxhash.Digest
 }
 
-func (w *rollingBaseWriter) start(p rollingLayout) (err error) {
-	w.layout = p
+func (w *rollingBaseWriter) start(p pageLayout) (err error) {
 	w.meta = rollingPartMeta{id: p.id, count: p.count, nonce: rollingNonce()}
-	part, mask := w.meta.names()
-	w.part, err = w.files.create(part, p.size)
+	w.part, err = w.files.create(w.meta.partName(), p.size)
 	if err != nil {
 		return err
 	}
-	w.mask, err = w.files.create(mask, uint64(p.count)*uint64(w.output.width)) //nolint:gosec // G115: mask width is 1, 2, 4, or 8.
-	if err != nil {
-		return err
-	}
-	w.output.start(w.part, w.mask, 0, 0, p, true)
-	w.sidecarHash.Reset()
-	w.output.masks.Reset(w)
+	w.output.start(w.part, 0, p)
+	w.partHash.Reset()
 	return nil
 }
 
-// Write streams each buffer of standalone sidecar bytes to disk and its digest.
-func (w *rollingBaseWriter) Write(p []byte) (int, error) {
-	n, err := w.mask.Write(p)
-	_, _ = w.sidecarHash.Write(p[:n])
-	return n, err
+func (w *rollingBaseWriter) add(code []byte, mask uint64) error {
+	pageHash(&w.partHash, code, mask)
+	return w.output.add(code, mask)
 }
 
 func (w *rollingBaseWriter) close() (err error) {
@@ -177,23 +85,18 @@ func (w *rollingBaseWriter) close() (err error) {
 		err = w.part.Close()
 		w.part = nil
 	}
-	if w.mask != nil {
-		err = errors.Join(err, w.mask.Close())
-		w.mask = nil
-	}
 	return err
 }
 
 func (w *rollingBaseWriter) finish(ctx context.Context) (p rollingPartMeta, err error) {
-	if err = w.output.flush(w.layout); err != nil {
+	p = w.meta
+	if err = w.output.flush(); err != nil {
 		return p, err
 	}
+	p.keyDigest = w.partHash.Sum64()
 	if w.hashBuf == nil {
 		w.hashBuf = make([]byte, 32<<10)
 	}
-	p = w.meta
-	p.keyDigest = w.output.keyHash.Sum64()
-	p.sidecarDigest = w.sidecarHash.Sum64()
 	w.partHash.Reset()
 	// The offset writers have not changed the descriptor's read position.
 	_, err = io.CopyBuffer(&w.partHash, rollingContextReader{ctx, w.part}, w.hashBuf)
@@ -213,7 +116,7 @@ func (f *rollingFiles) catalog(start, end uint32, entries []rollingPartMeta) (re
 	w := bufio.NewWriterSize(io.MultiWriter(file, h), int(min(size, 16<<10)))
 	var buf [rollingCatalogEntryBytes]byte
 	copy(buf[:], rollingCatalogMagic)
-	le.PutUint32(buf[8:], uint32(len(entries))) //nolint:gosec // G115: one entry per 16-bit partition ID.
+	le.PutUint32(buf[8:], uint32(len(entries))) //nolint:gosec // G115: at most 256 partitions.
 	le.PutUint32(buf[12:], start)
 	le.PutUint32(buf[16:], end)
 	if _, err = w.Write(buf[:rollingCatalogHeader]); err != nil {
@@ -231,11 +134,11 @@ func (f *rollingFiles) catalog(start, end uint32, entries []rollingPartMeta) (re
 	return rollingReference(name, h.Sum64()), nil
 }
 
-func rollingBuildSlices(layouts []rollingLayout, width int) []rollingSlice {
+func rollingBuildSlices(layouts []pageLayout) []rollingSlice {
 	const n = rollingSlices
 	var weights [rollingIDs + 1]uint64
 	for _, p := range layouts {
-		weights[int(p.id)+1] = p.size + uint64(p.count)*uint64(width) //nolint:gosec // G115: mask width is 1, 2, 4, or 8.
+		weights[int(p.id)+1] = p.size
 	}
 	for i := 1; i <= rollingIDs; i++ {
 		weights[i] += weights[i-1]
@@ -279,7 +182,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	if err := context.Cause(ctx); err != nil {
 		return m, err
 	}
-	width, err := rollingOwners(opt.Owners)
+	err = rollingOwners(opt.Owners)
 	if err != nil {
 		return m, err
 	}
@@ -297,7 +200,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 			return m, err
 		}
 	}
-	budget := min(rollingInstallSortMemory, max(2*MaxKey+16, rollingBudget(workspace)))
+	budget := min(rollingInstallSortMemory, max(2*maxCode, rollingBudget(workspace)))
 	runBuffer := 4 << 10
 	if budget >= 1<<20 {
 		runBuffer = 64 << 10
@@ -366,7 +269,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 				return rollingReadMerged(ctx, readers[:candidate.count], func(run int) (*rollingKeyReader, uint64, error) {
 					it, err := store.open(runName(i, candidate.pass, run), 4<<10)
 					return it, 0, err
-				}, func(key []byte, _ uint64) error { return visit(key) })
+				}, visitNames(visit))
 			})
 		}
 		if err != nil && opt.RetryOwner != nil && ctx.Err() == nil {
@@ -414,11 +317,6 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	if err := addOwners(mask); err != nil {
 		return m, err
 	}
-	if opt.CheckBuild != nil {
-		if err := opt.CheckBuild(named); err != nil {
-			return m, err
-		}
-	}
 	prepare := func() func(func([]byte, uint64) error) error {
 		sorter.release()
 		pathCount := 0
@@ -453,7 +351,18 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		return err
 	}
 	// The read phase merges the sorted runs to size the output partitions.
-	layouts, count, err := rollingLayouts(read)
+	var base *Rolling
+	if first != nil {
+		base = first.Base
+	}
+	measure := func(base *Rolling) ([]pageLayout, int, error) {
+		layouts, count, added, err := rollingLayouts(read, base)
+		if err == nil && opt.CheckBuild != nil {
+			err = opt.CheckBuild(named, count, added)
+		}
+		return layouts, count, err
+	}
+	layouts, count, err := measure(base)
 	if err != nil {
 		return m, err
 	}
@@ -468,7 +377,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		}
 		if len(active) != before {
 			read = prepare()
-			layouts, count, err = rollingLayouts(read)
+			layouts, count, err = measure(nil)
 			if err != nil {
 				return m, err
 			}
@@ -480,7 +389,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	if err != nil {
 		return m, err
 	}
-	w := rollingBaseWriter{files: &files, output: rollingOutput{width: width}}
+	w := rollingBaseWriter{files: &files}
 	defer w.close()
 	entries := make([]rollingPartMeta, 0, len(layouts))
 	finish := func() error {
@@ -494,7 +403,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 		return e
 	}
 	err = readFinal(func(key []byte, mask uint64) error {
-		if w.part == nil || psnID(key) != w.layout.id {
+		if w.part == nil || uint16(key[0]) != w.meta.id {
 			if e := finish(); e != nil {
 				return e
 			}
@@ -502,7 +411,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 				return e
 			}
 		}
-		return w.output.add(key, mask)
+		return w.add(key, mask)
 	})
 	if err != nil {
 		return m, err
@@ -510,7 +419,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 	if err = finish(); err != nil {
 		return m, err
 	}
-	ranges := rollingBuildSlices(layouts, width)
+	ranges := rollingBuildSlices(layouts)
 	for i := range ranges {
 		if err := context.Cause(ctx); err != nil {
 			return m, err
@@ -534,7 +443,7 @@ func BuildRolling(ctx context.Context, opt RollingOptions, workspace int64, owne
 }
 
 //nolint:gosec // G115: counts are bounded before encoding; segment offsets fit uint32, and salt deliberately wraps.
-func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts []rollingLayout, count int, read func(func([]byte, uint64) error) error, union *int, available int64) (out rollingSegment, err error) {
+func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts []pageLayout, count int, read func(func([]byte, uint64) error) error, union *int, available int64) (out rollingSegment, err error) {
 	if count < 0 || uint64(count) > math.MaxUint32 {
 		return out, errRolling
 	}
@@ -548,8 +457,8 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 	header := uint64(rollingSegmentHeader) + (uint64(len(layouts))+1)*rollingSegmentEntryBytes
 	size := header + filterSize
 	for _, p := range layouts {
-		size += p.size + uint64(p.count)*uint64(r.width)
-		if size > psnMaxShardLength {
+		size += p.size
+		if size > pageMaxSize {
 			return out, errRolling
 		}
 	}
@@ -572,7 +481,7 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 	off, index := header, uint32(0)
 	var b [rollingSegmentEntryBytes]byte
 	for _, p := range layouts {
-		next := off + p.size + uint64(p.count)*uint64(r.width)
+		next := off + p.size
 		le.PutUint16(b[:], p.id)
 		le.PutUint32(b[2:], uint32(off))
 		le.PutUint32(b[6:], index)
@@ -592,12 +501,12 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 	if err = w.Flush(); err != nil {
 		return out, err
 	}
-	output := rollingOutput{width: r.width}
+	var output pageWriter
 	var part int
 	pos := header
-	start := func(p rollingLayout) {
-		output.start(f, f, int64(pos), int64(pos+p.size), p, false)
-		pos += p.size + uint64(p.count)*uint64(r.width)
+	start := func(p pageLayout) {
+		output.start(f, int64(pos), p)
+		pos += p.size
 	}
 	if len(layouts) != 0 {
 		start(layouts[0])
@@ -607,8 +516,8 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 		if part >= len(layouts) {
 			return errRolling
 		}
-		if psnID(key) != layouts[part].id {
-			if e := output.flush(layouts[part]); e != nil {
+		if uint16(key[0]) != layouts[part].id {
+			if e := output.flush(); e != nil {
 				return e
 			}
 			part++
@@ -617,7 +526,7 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 			}
 			start(layouts[part])
 		}
-		before := r.OwnerMask(key)
+		before := r.codeMask(key)
 		after := before ^ bits
 		if before == 0 {
 			if *union == math.MaxInt {
@@ -637,7 +546,7 @@ func (r *Rolling) writeSegment(ctx context.Context, files *rollingFiles, layouts
 		return out, err
 	}
 	if len(layouts) != 0 {
-		if err = output.flush(layouts[part]); err != nil {
+		if err = output.flush(); err != nil {
 			return out, err
 		}
 	}
@@ -723,14 +632,14 @@ func (f *RollingRefresh) apply(ctx context.Context, changes []*RollingChange, sy
 			return it, 1 << c.owner, err
 		}, visit)
 	}
-	layouts, n, err := rollingLayouts(read)
+	layouts, n, _, err := rollingLayouts(read, r)
 	if err != nil {
 		return m, err
 	}
 	return f.applyMerged(ctx, layouts, n, read, syncFiles)
 }
 
-func (f *RollingRefresh) applyMerged(ctx context.Context, layouts []rollingLayout, n int, read func(func([]byte, uint64) error) error, syncFiles func(*os.File, []string) error) (m RollingManifest, err error) {
+func (f *RollingRefresh) applyMerged(ctx context.Context, layouts []pageLayout, n int, read func(func([]byte, uint64) error) error, syncFiles func(*os.File, []string) error) (m RollingManifest, err error) {
 	r := f.store
 
 	dir, err := os.Open(r.dir)
@@ -756,14 +665,14 @@ func (f *RollingRefresh) applyMerged(ctx context.Context, layouts []rollingLayou
 		return m, err
 	}
 	defer unmapFile(data)
-	pending := rollingSegmentMap{data: data, width: r.width}
+	pending := rollingSegmentMap{data: data}
 	if err = pending.validate(ctx, seg.Count, len(m.Owners)); err != nil {
 		return m, err
 	}
 	segments := make([]rollingSegmentMap, len(r.segments)+1)
 	copy(segments, r.segments)
 	segments[len(r.segments)] = pending
-	next := Rolling{m: m, width: r.width, base: r.base, segments: segments}
+	next := Rolling{m: m, base: r.base, segments: segments}
 	if err = next.index(ctx); err != nil {
 		return m, err
 	}
@@ -821,7 +730,7 @@ func (f *RollingRefresh) applyMerged(ctx context.Context, layouts []rollingLayou
 }
 
 func (r *Rolling) foldPartitions(ctx context.Context, next *Rolling, files *rollingFiles, fold int, perSlice *[rollingSlices]int64) error {
-	w := rollingBaseWriter{files: files, output: rollingOutput{width: r.width}}
+	w := rollingBaseWriter{files: files}
 	defer w.close()
 	var entries []rollingPartMeta
 	for i := range fold {
@@ -852,7 +761,7 @@ func (r *Rolling) foldSlice(ctx context.Context, next *Rolling, parts []rollingL
 	updated := false
 	var merge rollingPartMerge
 	var base rollingPartCursor
-	var measure rollingMeasure
+	var measure pageMeasure
 	for _, p := range parts {
 		if err := context.Cause(ctx); err != nil {
 			return nil, false, err
@@ -867,23 +776,24 @@ func (r *Rolling) foldSlice(ctx context.Context, next *Rolling, parts []rollingL
 		measure.reset(p.id)
 		same := p.base >= 0
 		if same {
-			base.start(r.base[p.base])
+			base.rewind(r.base[p.base])
+			base.advance()
 		}
 		for n, v := 0, merge.next(); v != nil; n, v = n+1, merge.next() {
 			if n&1023 == 0 && ctx.Err() != nil {
 				return nil, false, context.Cause(ctx)
 			}
-			mask := v.run.mask(v.index, r.width)
+			mask := v.run.part.mask(v.index)
 			if mask == 0 {
 				continue
 			}
 			if same {
-				same = !base.exhausted() && bytes.Equal(base.key, v.key) && base.run.mask(base.index, r.width) == mask
+				same = !base.exhausted() && bytes.Equal(base.code, v.code) && base.run.part.mask(base.index) == mask
 				if same {
 					base.advance()
 				}
 			}
-			if err := measure.add(v.key); err != nil {
+			if err := measure.add(v.code, mask); err != nil {
 				return nil, false, err
 			}
 		}
@@ -891,11 +801,12 @@ func (r *Rolling) foldSlice(ctx context.Context, next *Rolling, parts []rollingL
 			entries = append(entries, catalog.entry(int(p.base)-catalog.first))
 			continue
 		}
-		if measure.layout.count == 0 {
+		layout := measure.layout()
+		if layout.count == 0 {
 			updated = updated || p.base >= 0
 			continue
 		}
-		if err := w.start(measure.layout); err != nil {
+		if err := w.start(layout); err != nil {
 			return nil, false, err
 		}
 		next.mergePart(&merge, p)
@@ -903,8 +814,8 @@ func (r *Rolling) foldSlice(ctx context.Context, next *Rolling, parts []rollingL
 			if n&1023 == 0 && ctx.Err() != nil {
 				return nil, false, context.Cause(ctx)
 			}
-			if mask := v.run.mask(v.index, r.width); mask != 0 {
-				if err := w.output.add(v.key, mask); err != nil {
+			if mask := v.run.part.mask(v.index); mask != 0 {
+				if err := w.add(v.code, mask); err != nil {
 					return nil, false, err
 				}
 			}
@@ -1009,252 +920,6 @@ func rollingReference(name string, sum uint64) rollingFile {
 	var encoded [16]byte
 	hex.Encode(encoded[:], b[:])
 	return rollingFile{Name: name, XXH64: string(encoded[:])}
-}
-
-// Shard encoding and decoding.
-
-// A shard stores a count, uint32 block offsets, and front-coded records
-// with a full key every 16 records. Offsets are relative to the shard.
-const (
-	psnBlock          = 16
-	psnMaxShardLength = min(1<<32-1, uint64(^uint(0)>>1))
-	psnMaxVarintBytes = 3 // MaxKey fits in three 7-bit groups.
-)
-
-// MaxKey is the maximum canonical key length in bytes.
-const MaxKey = 65535
-
-var (
-	le           = binary.LittleEndian
-	errPartition = errors.New("compactset: invalid name partition")
-)
-
-type psnPartition struct {
-	id    uint16
-	count uint32
-	data  []byte
-}
-
-func psnID(k []byte) uint16 {
-	var id uint16
-	if len(k) > 0 {
-		id = uint16(k[0]) << 8
-	}
-	if len(k) > 1 {
-		id |= uint16(k[1])
-	}
-	return id
-}
-
-var psnNewline = [1]byte{'\n'}
-
-func psnVarintSize(n int) int {
-	if n < 1<<7 {
-		return 1
-	}
-	if n < 1<<14 {
-		return 2
-	}
-	return 3
-}
-
-func psnRecordPrefix(previous, key []byte, count uint32) int {
-	if count%psnBlock == 0 {
-		return 0
-	}
-	n := min(len(previous), len(key))
-	i := 0
-	for i < n && previous[i] == key[i] {
-		i++
-	}
-	return i
-}
-
-func psnBlockCount(count uint32) int {
-	return int((uint64(count) + psnBlock - 1) / psnBlock) //nolint:gosec // G115: at most 1<<28 blocks.
-}
-
-// Both write buffers stay fixed-size even if every rule lies in one shard.
-// Block offsets and records are streamed into disjoint ranges of that file.
-type psnWriter struct {
-	offsets, records *bufio.Writer
-	header           [2 * psnMaxVarintBytes]byte
-	offset           [4]byte
-	prev             []byte
-	count            uint32
-	pos              uint64
-}
-
-func (w *psnWriter) add(key []byte) error {
-	prefix := psnRecordPrefix(w.prev, key, w.count)
-	suffix := key[prefix:]
-	b := w.header[:]
-	n := binary.PutUvarint(b, uint64(prefix)) //nolint:gosec // G115: prefix is a length in key.
-	n += binary.PutUvarint(b[n:], uint64(len(suffix)))
-	next := w.pos + uint64(n+len(suffix)) //nolint:gosec // G115: both summands are byte lengths.
-	if next > psnMaxShardLength {
-		return errPartition
-	}
-	if w.count%psnBlock == 0 {
-		le.PutUint32(w.offset[:], uint32(w.pos)) //nolint:gosec // G115: w.pos is below next, which fits uint32.
-		if _, err := w.offsets.Write(w.offset[:]); err != nil {
-			return err
-		}
-	}
-	if _, err := w.records.Write(b[:n]); err != nil {
-		return err
-	}
-	if _, err := w.records.Write(suffix); err != nil {
-		return err
-	}
-	w.pos = next
-	w.count++
-	w.prev = append(w.prev[:0], key...)
-	return nil
-}
-
-func psnMinSize(count uint32) int64 {
-	return 4 + int64(psnBlockCount(count))*4 + int64(count)*2
-}
-
-func (p *psnPartition) offset(block int) int { return int(le.Uint32(p.data[4+block*4:])) }
-
-func (p *psnPartition) firstInBlock(block int) []byte {
-	pos := p.offset(block)
-	_, n, width := psnRecordLengths(p.data[pos:])
-	start := pos + width
-	return p.data[start : start+n]
-}
-
-// A zero width denotes a truncated, non-canonical, or out-of-range length.
-func psnReadVarint(data []byte) (value, width int) {
-	if len(data) == 0 {
-		return 0, 0
-	}
-	first := int(data[0])
-	if first < 1<<7 {
-		return first, 1
-	}
-	value = first & 0x7f
-	for i := 1; i < min(len(data), psnMaxVarintBytes); i++ {
-		b := int(data[i])
-		value |= (b & 0x7f) << (7 * i)
-		if b < 1<<7 {
-			if b == 0 || value > MaxKey {
-				return 0, 0
-			}
-			return value, i + 1
-		}
-	}
-	return 0, 0
-}
-func psnRecordLengths(data []byte) (prefix, suffix, width int) {
-	if len(data) >= 2 && data[0]|data[1] < 0x80 {
-		return int(data[0]), int(data[1]), 2
-	}
-	return psnReadVarintLengths(data)
-}
-
-func psnReadVarintLengths(data []byte) (prefix, suffix, width int) {
-	prefix, a := psnReadVarint(data)
-	if a == 0 {
-		return 0, 0, 0
-	}
-	suffix, b := psnReadVarint(data[a:])
-	if b == 0 {
-		return 0, 0, 0
-	}
-	return prefix, suffix, a + b
-}
-
-type psnKeyValidator struct {
-	key    [MaxKey + 1]byte
-	pos, n int
-}
-
-func (v *psnKeyValidator) start(count uint32) {
-	v.pos, v.n = 4+4*psnBlockCount(count), 0
-}
-
-func (v *psnKeyValidator) next(p *psnPartition, i uint32) []byte {
-	data := p.data[v.pos:]
-	prefix, suffix, width := psnRecordLengths(data)
-	if width == 0 || prefix > v.n || suffix > len(data)-width || prefix+suffix > MaxKey {
-		return nil
-	}
-	if i%psnBlock == 0 && (prefix != 0 || p.offset(int(i/psnBlock)) != v.pos) {
-		return nil
-	}
-	tail := data[width : width+suffix]
-	// Compare before replacing the suffix. An inherited prefix was already
-	// validated, and is identical in the old and new keys.
-	if (i > 0 && bytes.Compare(v.key[prefix:v.n], tail) >= 0) || bytes.IndexByte(tail, '\n') >= 0 {
-		return nil
-	}
-	v.n = prefix + suffix
-	key := v.key[:v.n]
-	copy(key[prefix:], tail)
-	if psnID(key) != p.id {
-		return nil
-	}
-	v.pos += width + suffix
-	return key
-}
-
-func (p *psnPartition) checkedKeysDigest(ctx context.Context) (uint64, error) {
-	if le.Uint32(p.data) != p.count {
-		return 0, errPartition
-	}
-	var v psnKeyValidator
-	v.start(p.count)
-	h := xxhash.New()
-	for i := range p.count {
-		if i&1023 == 0 && ctx.Err() != nil {
-			return 0, context.Cause(ctx)
-		}
-		key := v.next(p, i)
-		if key == nil {
-			return 0, errPartition
-		}
-		// Hash the same LF-delimited keys as the writer, without a second
-		// hash call. A record's retained prefix never includes this byte.
-		key = append(key, '\n')
-		_, _ = h.Write(key)
-	}
-	if v.pos != len(p.data) {
-		return 0, errPartition
-	}
-	return h.Sum64(), nil
-}
-
-func (p *psnPartition) findInBlock(block int, key []byte) int {
-	if len(key) <= 512 {
-		var b [512]byte
-		return p.searchBlock(block, key, b[:len(key)])
-	}
-	return p.findInLongBlock(block, key)
-}
-func (p *psnPartition) findInLongBlock(block int, key []byte) int {
-	var b [MaxKey]byte
-	return p.searchBlock(block, key, b[:len(key)])
-}
-func (p *psnPartition) searchBlock(block int, key, b []byte) int {
-	pos, n := p.offset(block), 0
-	for i := range min(psnBlock, int(p.count)-block*psnBlock) {
-		// These offsets and record lengths were checked when the run was mapped.
-		prefix, suffix, width := psnRecordLengths(p.data[pos:])
-		pos += width
-		copy(b[min(prefix, len(b)):], p.data[pos:pos+suffix])
-		pos, n = pos+suffix, prefix+suffix
-		cmp := bytes.Compare(b[:min(n, len(b))], key)
-		if cmp == 0 && n == len(key) {
-			return i
-		}
-		if cmp > 0 || (cmp == 0 && n > len(key)) {
-			break
-		}
-	}
-	return -1
 }
 
 // Bounded external sorting.
@@ -1399,14 +1064,16 @@ func (s *rollingInstallSorter) sortRuns(ctx context.Context, scan *bufio.Scanner
 		spans = spans[:0]
 		return nil
 	}
+	var buf [maxCode]byte
 	for n, more := 0, true; more; n, more = n+1, scan.Scan() {
 		if n&1023 == 0 && ctx.Err() != nil {
 			return 0, context.Cause(ctx)
 		}
 		b := scan.Bytes()
-		if len(b) > MaxKey {
-			return runs, fmt.Errorf("compactset: key exceeds %d bytes", MaxKey)
+		if len(b) == 0 || len(b) > MaxKey {
+			return runs, fmt.Errorf("%w: expected a name of 1–%d bytes", errRolling, MaxKey)
 		}
+		b = appendCode(buf[:0], b)
 		if len(arena)+len(b) > cap(arena) || len(spans) == cap(spans) {
 			if err := flush(); err != nil {
 				return runs, err
@@ -1694,12 +1361,12 @@ func (it *rollingKeyReader) advanceKey() {
 		return
 	}
 	n := le.Uint32(it.header[:])
-	if n > MaxKey {
+	if n == 0 || n > maxCode {
 		it.err = errRolling
 		return
 	}
 	if int(n) > cap(it.key) {
-		it.key = make([]byte, max(int(n), min(MaxKey, max(256, 2*cap(it.key)))))
+		it.key = make([]byte, max(int(n), min(maxCode, max(256, 2*cap(it.key)))))
 	}
 	it.key = it.key[:n]
 	_, it.err = io.ReadFull(it.input, it.key)

@@ -89,7 +89,7 @@ func (c *RollingChange) Iterate(ctx context.Context, visit func([]byte) error) e
 	return rollingReadMerged(ctx, readers[:], func(int) (*rollingKeyReader, uint64, error) {
 		it, err := c.reader()
 		return it, 1 << c.owner, err
-	}, func(key []byte, _ uint64) error { return visit(key) })
+	}, visitNames(visit))
 }
 
 type rollingKeySet struct {
@@ -138,85 +138,19 @@ func (s *rollingSeen) nextUnseen(ctx context.Context, index, end int) int {
 }
 
 type rollingPartCursor struct {
-	run        rollingRun
-	key        []byte
-	pos, index int
-	source     int
-}
-
-func (c *rollingPartCursor) start(run rollingRun) {
-	c.rewind(run)
-	c.advance()
+	run rollingRun
+	pageCursor
+	source int
 }
 
 func (c *rollingPartCursor) rewind(run rollingRun) {
-	c.run, c.index = run, -1
-	c.pos = 4 + 4*psnBlockCount(run.part.count)
-	c.key = c.key[:0]
+	c.run = run
+	c.pageCursor.rewind(&c.run.part)
 }
-
-func (c *rollingPartCursor) advance() {
-	c.index++
-	if c.exhausted() {
-		return
-	}
-	// Run validation ensures every block starts with a zero prefix length.
-	rec := c.run.part.data[c.pos:]
-	prefix, suffix, width := psnRecordLengths(rec)
-	n := prefix + suffix
-	if n > cap(c.key) {
-		b := make([]byte, n, max(n, min(MaxKey, max(256, 2*cap(c.key)))))
-		copy(b, c.key[:prefix])
-		c.key = b
-	}
-	c.key = c.key[:n]
-	copy(c.key[prefix:], rec[width:width+suffix])
-	c.pos += width + suffix
-}
-
-func (c *rollingPartCursor) exhausted() bool { return c.index >= int(c.run.part.count) }
-
-// seek tests ordered keys against a validated run. Keep the decoded key
-// between probes and skip blocks whose keys cannot match the next probe.
-func (c *rollingPartCursor) seek(key []byte) bool {
-	if c.exhausted() {
-		return false
-	}
-	part := &c.run.part
-	next := c.index/psnBlock + 1
-	blocks := psnBlockCount(part.count)
-	if next < blocks && bytes.Compare(part.firstInBlock(next), key) <= 0 {
-		block := next + sort.Search(blocks-next-1, func(i int) bool {
-			return bytes.Compare(part.firstInBlock(next+1+i), key) > 0
-		})
-		c.pos, c.index = part.offset(block), block*psnBlock-1
-		c.advance()
-	}
-	if c.index < 0 {
-		c.advance()
-	}
-	for !c.exhausted() {
-		if cmp := bytes.Compare(c.key, key); cmp >= 0 {
-			return cmp == 0
-		}
-		c.advance()
-	}
-	return false
-}
-
 func (c *rollingPartCursor) advanceUnseen(ctx context.Context, seen *rollingSeen) {
 	end := c.run.index + int(c.run.part.count)
 	target := seen.nextUnseen(ctx, c.run.index+c.index+1, end) - c.run.index
-	if target == int(c.run.part.count) {
-		c.index = target
-		return
-	}
-	if block := target / psnBlock; block != c.index/psnBlock {
-		c.pos, c.index = c.run.part.offset(block), block*psnBlock-1
-	}
-	for c.index < target {
-		c.advance()
-	}
+	c.advanceTo(target)
 }
 
 // Only overlay runs enter the heap. Equal keys prefer the newer cursor,
@@ -268,7 +202,7 @@ func (m *rollingPartMerge) shadow(c *rollingPartCursor) {
 }
 
 func (m *rollingPartMerge) less(a, b int) bool {
-	cmp := bytes.Compare(m.cursors[a].key, m.cursors[b].key)
+	cmp := bytes.Compare(m.cursors[a].code, m.cursors[b].code)
 	return cmp < 0 || (cmp == 0 && a < b)
 }
 
@@ -325,7 +259,7 @@ func (m *rollingPartMerge) next() *rollingPartCursor {
 	}
 	winner := &m.cursors[m.heap[0]]
 	if m.hasBase {
-		cmp := bytes.Compare(m.base.key, winner.key)
+		cmp := bytes.Compare(m.base.code, winner.code)
 		if cmp < 0 {
 			m.baseWon = true
 			return &m.base
@@ -338,7 +272,7 @@ func (m *rollingPartMerge) next() *rollingPartCursor {
 	}
 	// A subtree can only contain another copy if its minimum is a copy.
 	for i := 1; i <= 2; i++ {
-		for i < len(m.heap) && bytes.Equal(winner.key, m.cursors[m.heap[i]].key) {
+		for i < len(m.heap) && bytes.Equal(winner.code, m.cursors[m.heap[i]].code) {
 			m.shadow(&m.cursors[m.heap[i]])
 			m.advance(i)
 		}
@@ -519,16 +453,18 @@ func (f *RollingRefresh) Diff(ctx context.Context, owner string, body io.Reader)
 	}
 	bucket := 0
 	scan := rollingScanner(body, 64<<10)
+	var buf [maxCode]byte
 	for n := 0; scan.Scan(); n++ {
 		if n&1023 == 0 && ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
 		key := scan.Bytes()
-		if len(key) > MaxKey {
-			return nil, fmt.Errorf("%w: key too long", errRolling)
+		if len(key) == 0 || len(key) > MaxKey {
+			return nil, fmt.Errorf("%w: expected a name of 1–%d bytes", errRolling, MaxKey)
 		}
+		key = appendCode(buf[:0], key)
 		if len(ends) > 1 {
-			id := int(psnID(key))
+			id := int(key[0])
 			if id >= ends[bucket] || (bucket > 0 && id < ends[bucket-1]) {
 				bucket = sort.SearchInts(ends, id+1)
 			}
@@ -590,7 +526,7 @@ func (r *Rolling) diffScratchBudget() int64 {
 	}
 	// Allow for one base cursor, the scanner, and spill I/O. Very small
 	// budgets reserve a fraction instead of assuming every key is maximal.
-	return (int64(maxRuns)+2)*(MaxKey+256) + 16<<10
+	return (int64(maxRuns)+2)*(maxCode+256) + 80<<10
 }
 
 // Split by record volume, including older versions that the merge visits.
@@ -671,7 +607,7 @@ func (r *Rolling) diffJoin(ctx context.Context, merge *rollingPartMerge, parts [
 		it.advance()
 		id = rollingIDs
 		if it.valid {
-			id = int(psnID(it.key))
+			id = int(it.key[0])
 		}
 	}
 	next()
@@ -712,7 +648,7 @@ func (r *Rolling) diffJoin(ctx context.Context, merge *rollingPartMerge, parts [
 			}
 			cmp := 1
 			for id == pid {
-				cmp = bytes.Compare(it.key, v.key)
+				cmp = bytes.Compare(it.key, v.code)
 				if cmp >= 0 {
 					break
 				}
@@ -722,7 +658,7 @@ func (r *Rolling) diffJoin(ctx context.Context, merge *rollingPartMerge, parts [
 				next()
 				cmp = 1
 			}
-			owned := v.run.mask(v.index, r.width)&bit != 0
+			owned := v.run.part.mask(v.index)&bit != 0
 			if !wholeBody && (!owned || cmp == 0) {
 				seen[v.source].mark(v.run.index + v.index)
 			}
@@ -734,7 +670,7 @@ func (r *Rolling) diffJoin(ctx context.Context, merge *rollingPartMerge, parts [
 				}
 				next()
 			} else if wholeBody && owned {
-				if err := remove(v.key); err != nil {
+				if err := remove(v.code); err != nil {
 					return err
 				}
 			}
@@ -771,8 +707,8 @@ func (r *Rolling) diffRemoves(ctx context.Context, merge *rollingPartMerge, part
 			if n&1023 == 0 && ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
-			if v.run.mask(v.index, r.width)&bit != 0 && !seen[v.source].has(v.run.index+v.index) {
-				if err := remove(v.key); err != nil {
+			if v.run.part.mask(v.index)&bit != 0 && !seen[v.source].has(v.run.index+v.index) {
+				if err := remove(v.code); err != nil {
 					return err
 				}
 			}
@@ -845,7 +781,7 @@ func (c *rollingKeySet) appendChunk(key []byte, limit int64) bool {
 		// chunks, rather than leaving a chain of large old arrays to GC.
 		n := int64(len(c.spans)) + 1
 		size := int64(len(c.arena) + len(key))
-		records := min(limit*n/(size+spanBytes*n), (limit-MaxKey)/spanBytes)
+		records := min(limit*n/(size+spanBytes*n), (limit-maxCode)/spanBytes)
 		arena := make([]byte, len(c.arena), limit-spanBytes*records)
 		copy(arena, c.arena)
 		spans := make([]span, len(c.spans), records)
@@ -908,7 +844,7 @@ func (c *rollingKeySet) sortChunk() {
 	c.dedup()
 }
 
-// Group large chunks by PSN partition prefix before comparison sorting.
+// Group large chunks by their first two code bytes before comparison sorting.
 // Short keys share the zero bucket with NUL bytes and are ordered by the
 // full comparison within that bucket.
 func (c *rollingKeySet) sortPrefix(spans []span, depth uint32) {

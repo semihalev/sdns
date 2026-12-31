@@ -148,8 +148,10 @@ func TestCompactRestartAdmissionCountsVerificationScratch(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"segments":[{"count":2048},{"count":0},{"count":4096}]}`), m); err != nil {
 		t.Fatal(err)
 	}
-	const needed uint64 = 2<<20 + names + 6144 + 2*3*65_535
-	budget := needed - 1
+	without := *m
+	without.Segments = nil
+	without.Count += 6144
+	budget := rollingOpenMemory(&without)
 	c := compactManager{
 		admissionObserver: compactAdmissionObserver{memory: func() (uint64, error) { return budget, nil }},
 		manifest:          compactManifest{Rolling: m},
@@ -157,7 +159,7 @@ func TestCompactRestartAdmissionCountsVerificationScratch(t *testing.T) {
 	if _, _, err := c.admitRolling(admitRestart, "restart"); !errors.Is(err, errRollingRAM) {
 		t.Fatalf("accepted restart without count-verification scratch: %v", err)
 	}
-	budget++
+	budget = rollingOpenMemory(m)
 	if _, _, err := c.admitRolling(admitRestart, "restart"); err != nil {
 		t.Fatalf("refused restart with sufficient scratch: %v", err)
 	}
@@ -173,8 +175,36 @@ func TestCompactFirstLoadRefusedForMemory(t *testing.T) {
 	if err := b.refreshCompact(true); !errors.Is(err, errRollingRAM) || requests.Load() != 0 {
 		t.Fatalf("got %v and %d requests, want memory refusal before download", err, requests.Load())
 	}
+	// Call the build directly to exercise the reserve check after download.
+	c := b.compact
+	available, workspace := uint64(compactDeviceReserve-1), uint64(rollingRefreshStoreWorkspace)
+	before, err := os.ReadDir(c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.buildRolling(true, available, workspace, true); !errors.Is(err, errRollingRAM) || requests.Load() != 1 {
+		t.Fatalf("got %v and %d requests, want memory refusal after download", err, requests.Load())
+	}
+	if after, err := os.ReadDir(c.dir); err != nil || len(after) != len(before) {
+		t.Fatalf("first load wrote files before memory refusal: %v, %v", after, err)
+	}
 	rollingExpect(t, b, true, "local.test")
 	rollingExpect(t, b, false, "feed.test")
+}
+
+func TestCompactFirstLoadOverlappingFeeds(t *testing.T) {
+	// Charging eight bytes per row across both feeds would exceed the reserve.
+	const rows = (compactDeviceReserve-rollingInstallWorkspace)/(2*8) + 1
+	body := strings.Repeat("overlap.test\n", rows)
+	b := newCompactFirstLoad(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}, "/one", "/two")
+	// Only local.test and overlap.test go into the store.
+	b.compact.admissionObserver.memory = func() (uint64, error) { return compactDeviceReserve, nil }
+	if err := b.refreshCompact(true); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, b, true, "local.test", "overlap.test")
 }
 
 func TestCompactBuildMemorySamples(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"time"
@@ -558,7 +559,12 @@ func (c *compactManager) checkRollingManifest(m compactManifest) (err error) {
 		}
 	}()
 	if m.Rolling != nil {
-		if err := m.Rolling.CheckLayout(); err != nil {
+		if m.Rolling.Version == 4 {
+			err = compactset.CheckV4Layout(*m.Rolling)
+		} else {
+			err = m.Rolling.CheckLayout()
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -650,7 +656,28 @@ func (c *compactManager) checkCompactFeedShrink(uris []string, uri, id string, b
 
 var errRollingNoFeedNames = compactFeedFailure{errors.New("no feed delivered any names")}
 
+// Count heap pages still backed by the OS, including freed scratch that
+// the scavenger hasn't returned yet. Sampling doesn't force a collection.
+func rollingHeapBytes() uint64 {
+	s := [...]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+	}
+	metrics.Read(s[:])
+	return s[0].Value.Uint64() + s[1].Value.Uint64() + s[2].Value.Uint64()
+}
+
+// A full GC is expensive on routers. Only force one after a substantial
+// increase, once the builder and its temporary buffers are out of scope.
+func trimRollingHeap(before uint64) {
+	if rollingHeapBytes() >= before+8<<20 {
+		debug.FreeOSMemory()
+	}
+}
+
 func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64, first bool) error {
+	defer trimRollingHeap(rollingHeapBytes())
 	uris := b.cfg.BlockLists
 	c := b.compact
 	stage, message := "install", "Compact blocklist installed"
@@ -660,7 +687,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	} else if previous != nil {
 		stage, message = "rebuild", "Compact blocklist rebuilt"
 	}
-	input := rollingInstallInput{manager: c, available: available}
 	ledger := rollingLedger(workspace)
 	fingerprint, err := b.compactLocalFingerprint(ledger)
 	if err != nil {
@@ -699,8 +725,15 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 	metadata := make(map[string]compactRollingSourceMetadata, len(uris))
 	owners := make(map[string]func() (io.ReadCloser, error), len(uris)+compactReservedOwners)
 	current := c.base
+	if current != nil {
+		defer func() {
+			// A successful rebuild opens fresh mappings and closes current.
+			if c.base == current {
+				current.ReleasePages()
+			}
+		}()
+	}
 	var feedErrors []error
-	var beforeFeed rollingInstallInput
 	var feedURI, feedID string
 	stored := func(id string) io.ReadCloser {
 		_, feed := c.manifest.RollingSourceMetadata[id]
@@ -708,7 +741,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			return io.NopCloser(strings.NewReader(""))
 		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
-			return emitRollingOwner(ctx, input.wrap(w), current, id, nil)
+			return emitRollingOwner(ctx, w, current, id, nil)
 		})
 	}
 	owners[compactRollingLocalOwner] = func() (io.ReadCloser, error) {
@@ -717,7 +750,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			return stored(compactRollingLocalOwner), nil
 		}
 		return openCompactScanPipe(c.refreshContext, func(ctx context.Context, w io.Writer) error {
-			return b.emitRollingLocal(ctx, input.wrap(w), ledger, fingerprint)
+			return b.emitRollingLocal(ctx, w, ledger, fingerprint)
 		}), nil
 	}
 	for _, id := range [...]string{compactAPIAdd, compactAPIRemove} {
@@ -747,20 +780,28 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			}
 			zlog.Warn("Keeping stored compact blocklist feed", "error", err.Error())
 			feedErrors = append(feedErrors, err)
-			input = beforeFeed
 			metadata[id] = c.manifest.RollingSourceMetadata[id]
 			return stored(id)
 		}
 		if first && fingerprint == c.manifest.RollingLocalSHA {
 			_, retained := previous.RecordCounts()
 			opt.FirstSegment = &compactset.RollingFirstSegment{Base: current, Owners: compactFeedOwners, MaxKeys: firstSegmentLimit(retained)}
-			opt.CheckBuild = func(owners uint64) error {
-				if owners&compactFeedOwners == 0 {
-					return errRollingNoFeedNames
-				}
-				return nil
+		}
+	}
+	opt.CheckBuild = func(owners uint64, count, added int) error {
+		names, retained := uint64(count), uint64(0) //nolint:gosec // distinct name count is nonnegative
+		if segment := opt.FirstSegment; segment != nil {
+			if owners&compactFeedOwners == 0 {
+				return errRollingNoFeedNames
+			}
+			if count <= segment.MaxKeys {
+				live, records := previous.RecordCounts()
+				// Folding can only reduce the retained records.
+				retained = compactSizeAdd(records, names)
+				names = compactSizeAdd(live, uint64(added)) //nolint:gosec // added is nonnegative
 			}
 		}
+		return c.checkRollingReplacement(stage+" publication", available, rollingInstallMemory(names), names, retained)
 	}
 	for _, uri := range uris {
 		id := compactSourceID(uri)
@@ -771,7 +812,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 				return stored(id), nil
 			}
 			feedID = ""
-			beforeFeed = input
 			body, transport, err := requestCompactSource(c.refreshContext, uri, next)
 			if err != nil {
 				return nil, compactFeedFailure{compactFeedError(uris, uri, err)}
@@ -784,7 +824,7 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 			if current != nil {
 				feedURI, feedID = uri, id
 			}
-			return c.openRollingFeed(uris, uri, body, input.wrap), nil
+			return c.openRollingFeed(uris, uri, body), nil
 		}
 	}
 	m, err := compactset.BuildRolling(c.refreshContext, opt, int64(workspace), owners, previous) //nolint:gosec // workspace is capped at 1 GiB
@@ -792,10 +832,6 @@ func (b *BlockList) buildRolling(refreshRemote bool, available, workspace uint64
 		return errors.Join(append(feedErrors, b.publishRollingMetadata(metadata, fingerprint))...)
 	}
 	if err != nil {
-		return err
-	}
-	names, retained := m.RecordCounts()
-	if err := c.checkRollingReplacement(stage+" publication", available, rollingInstallMemory(names, input.bytes), names, retained); err != nil {
 		return err
 	}
 	open := func() (*compactset.Rolling, error) { return compactset.OpenRolling(c.refreshContext, opt, m) }
@@ -930,6 +966,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 	if len(uris) == 0 && !localChanged {
 		return 0, nil
 	}
+	var before uint64
 	var refresh *compactset.RollingRefresh
 	metadata := c.manifest.RollingSourceMetadata
 	if len(uris) != 0 {
@@ -946,6 +983,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			if err != nil {
 				return err
 			}
+			before = rollingHeapBytes()
 			refresh = c.base.BeginRefresh(int64(workspace), admitWrite) //nolint:gosec // workspace is capped at 1 GiB
 		}
 		change, err := compactOwnerDiff(c.refreshContext, refresh, id, open())
@@ -978,8 +1016,18 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		for _, change := range changes {
 			closeErr = errors.Join(closeErr, change.Close())
 		}
-		if err != nil && !onlyCompactFeedFailures(err) || supersedesUndurable || closeErr != nil {
+		failed := err != nil && !onlyCompactFeedFailures(err)
+		if failed || supersedesUndurable || closeErr != nil {
 			c.sweepCompactFiles("refresh", closeErr)
+		}
+		if refresh != nil {
+			// Resolve the live view under c.mu: publication may have closed
+			// the predecessor, retaining only some of its mappings.
+			c.base.ReleasePages()
+		}
+		// A fallback rebuild already collects before admission.
+		if refresh != nil && !failed {
+			trimRollingHeap(before)
 		}
 	}()
 	if localChanged {
@@ -1016,7 +1064,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			opened := false
 			err = diff(id, func() compactKeyPipe {
 				opened = true
-				return c.openRollingFeed(b.cfg.BlockLists, uri, body, nil)
+				return c.openRollingFeed(b.cfg.BlockLists, uri, body)
 			}, func(change *compactset.RollingChange) error {
 				if change == nil || change.Removes <= change.Adds {
 					return nil

@@ -1,6 +1,6 @@
 // Package compactset stores exact, disk-backed blocklist names and ownership.
-// It partitions sorted names into shards that store each record's shared prefix
-// length and remaining bytes, with a full name at the start of each block.
+// It partitions coded names by first byte. Each page front-codes blocks of
+// names and stores their ownership masks in the same file.
 //
 // A catalog routes keys to base partitions. Lookup checks newer immutable
 // segments first, ignoring any at or below the catalog slice's FoldedThrough.
@@ -11,6 +11,7 @@ package compactset
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -29,22 +30,20 @@ import (
 )
 
 const (
-	rollingVersion           = 4
-	rollingIDs               = 1 << 16
-	rollingCatalogMagic      = "CMPRCAT4"
-	rollingSegmentMagic      = "CMPRSEG2"
+	rollingVersion           = 5
+	rollingIDs               = 256
+	rollingCatalogMagic      = "CMPRCAT5"
+	rollingSegmentMagic      = "CMPRSEG5"
 	rollingCatalogHeader     = 20
-	rollingCatalogEntryBytes = 46
+	rollingCatalogEntryBytes = 38
 	rollingSegmentHeader     = 20
 	rollingSegmentEntryBytes = 10
-	rollingPartPrefix        = "rolling-part-"
-	rollingMaskPrefix        = "rolling-mask-"
-	rollingCatalogPrefix     = "rolling-catalog-"
-	rollingSegmentPrefix     = "rolling-segment-"
+	rollingPartPrefix        = "rolling-v5-part-"
+	rollingCatalogPrefix     = "rolling-v5-catalog-"
+	rollingSegmentPrefix     = "rolling-v5-segment-"
 	rollingBuildPrefix       = ".rolling-build-"
 	rollingDiffPrefix        = ".rolling-diff-"
 	rollingBinarySuffix      = ".bin"
-	rollingPartSuffix        = ".psn"
 )
 
 const (
@@ -55,6 +54,7 @@ const (
 func rollingWorkers() int { return max(1, min(maxRollingWorkers, runtime.GOMAXPROCS(0)-1)) }
 
 var (
+	le                 = binary.LittleEndian
 	errRolling         = errors.New("compactset: invalid rolling store")
 	errMmapUnsupported = errors.New("compactset: mmap unsupported on this platform")
 )
@@ -80,10 +80,13 @@ type RollingOptions struct {
 	// keys visits the unique candidate keys and may only be called during
 	// CheckOwner. Each key is read-only and valid until the visitor returns.
 	CheckOwner func(id string, keys func(visit func([]byte) error) error) error
-	// CheckBuild sees which owners have names, as OwnerMask bits, before
-	// BuildRolling writes any policy file. An error stops the build.
-	// With FirstSegment, it sees only FirstSegment.Owners, even on a rebuild.
-	CheckBuild func(owners uint64) error
+	// CheckBuild sees owners with names (OwnerMask bits), the distinct name
+	// count, and how many of those names the build adds, before any policy
+	// file is written. An error stops the build.
+	// With FirstSegment it checks FirstSegment.Owners first, where names live
+	// in Base are not added. It checks all owners again if a rebuild brings in
+	// names from others; a full build adds every name.
+	CheckBuild func(owners uint64, names, added int) error
 }
 
 // RollingFirstSegment describes a store in which none of Owners has names yet.
@@ -137,6 +140,10 @@ func (m *RollingManifest) CheckLayout() error {
 	if m.Version != rollingVersion {
 		return fmt.Errorf("%w: rolling format version %d, want %d; reinstall the rolling store", errRolling, m.Version, rollingVersion)
 	}
+	return m.checkLayout(rollingIDs)
+}
+
+func (m *RollingManifest) checkLayout(ids uint32) error {
 	if len(m.Slices) != rollingSlices || m.Cursor < 0 || m.Cursor >= len(m.Slices) || m.Count < 0 {
 		return errRolling
 	}
@@ -144,14 +151,14 @@ func (m *RollingManifest) CheckLayout() error {
 	low := m.Sequence
 	catalogs := make(map[string]bool, len(m.Slices))
 	for _, s := range m.Slices {
-		if s.Start != end || s.End <= s.Start || s.End > rollingIDs || s.FoldedThrough > m.Sequence || catalogs[s.Catalog.Name] {
+		if s.Start != end || s.End <= s.Start || s.End > ids || s.FoldedThrough > m.Sequence || catalogs[s.Catalog.Name] {
 			return errRolling
 		}
 		catalogs[s.Catalog.Name] = true
 		end = s.End
 		low = min(low, s.FoldedThrough)
 	}
-	if end != rollingIDs || uint64(len(m.Segments)) != m.Sequence-low || len(m.Segments) >= len(m.Slices) {
+	if end != ids || uint64(len(m.Segments)) != m.Sequence-low || len(m.Segments) >= len(m.Slices) {
 		return errRolling
 	}
 	for i, s := range m.Segments {
@@ -188,34 +195,25 @@ func (m *RollingManifest) CountVerificationScratch() uint64 {
 	if segments == 0 {
 		return 0
 	}
-	return maxRollingWorkers * (segments + 1) * MaxKey
+	return maxRollingWorkers * (segments + 1) * (maxCode + 512)
 }
 
 type rollingPartMeta struct {
-	id                                        uint16
-	count                                     uint32
-	nonce                                     [16]byte
-	keyDigest, partitionDigest, sidecarDigest uint64
-}
-
-func (p rollingPartMeta) names() (string, string) {
-	return p.partName(), p.maskName()
+	id                         uint16
+	count                      uint32
+	nonce                      [16]byte
+	keyDigest, partitionDigest uint64
 }
 
 func (p rollingPartMeta) partName() string {
-	return fmt.Sprintf(rollingPartPrefix+"%04x-%x"+rollingPartSuffix, p.id, p.nonce)
-}
-
-func (p rollingPartMeta) maskName() string {
-	return fmt.Sprintf(rollingMaskPrefix+"%04x-%x"+rollingBinarySuffix, p.id, p.nonce)
+	return fmt.Sprintf(rollingPartPrefix+"%04x-%x"+rollingBinarySuffix, p.id, p.nonce)
 }
 
 // IsArtifact reports whether name has the form of an immutable store file.
 func IsArtifact(name string) bool {
 	return rollingArtifactName(name, rollingCatalogPrefix, rollingBinarySuffix, false) ||
 		rollingArtifactName(name, rollingSegmentPrefix, rollingBinarySuffix, false) ||
-		rollingArtifactName(name, rollingMaskPrefix, rollingBinarySuffix, true) ||
-		rollingArtifactName(name, rollingPartPrefix, rollingPartSuffix, true)
+		rollingArtifactName(name, rollingPartPrefix, rollingBinarySuffix, true) || isV4Artifact(name)
 }
 
 func rollingArtifactName(name, prefix, suffix string, partition bool) bool {
@@ -265,7 +263,6 @@ func parseRollingPart(b []byte) (p rollingPartMeta) {
 	copy(p.nonce[:], b[6:22])
 	p.keyDigest = le.Uint64(b[22:])
 	p.partitionDigest = le.Uint64(b[30:])
-	p.sidecarDigest = le.Uint64(b[38:])
 	return p
 }
 
@@ -275,14 +272,13 @@ func (p rollingPartMeta) encode(b []byte) {
 	copy(b[6:], p.nonce[:])
 	le.PutUint64(b[22:], p.keyDigest)
 	le.PutUint64(b[30:], p.partitionDigest)
-	le.PutUint64(b[38:], p.sidecarDigest)
 }
 
 // Distinct views may release their references concurrently. Reopen must hold
 // its predecessor open until it has acquired the references it needs.
 type rollingMapping struct {
-	refs          atomic.Int32
-	data, sidecar []byte
+	refs atomic.Int32
+	data []byte
 }
 
 func newRollingMapping(data []byte) *rollingMapping {
@@ -300,16 +296,11 @@ func (m *rollingMapping) release() error {
 	if m == nil || m.refs.Add(-1) != 0 {
 		return nil
 	}
-	err := unmapFile(m.data)
-	if m.sidecar != nil {
-		err = errors.Join(err, unmapFile(m.sidecar))
-	}
-	return err
+	return unmapFile(m.data)
 }
 
 type rollingRun struct {
-	part    psnPartition
-	masks   []byte
+	part    namePage
 	index   int
 	mapping *rollingMapping
 }
@@ -317,7 +308,7 @@ type rollingRun struct {
 type rollingSegmentMap struct {
 	data, filter []byte
 	blocks, salt uint32
-	parts, width int
+	parts        int
 	mapping      *rollingMapping
 }
 
@@ -334,8 +325,7 @@ func (s rollingSegmentMap) run(i int) rollingRun {
 	off, end := int(le.Uint32(b[2:])), int(le.Uint32(next[2:]))
 	index := le.Uint32(b[6:])
 	count := le.Uint32(next[6:]) - index
-	maskStart := end - int(count)*s.width
-	return rollingRun{part: psnPartition{id: le.Uint16(b), count: count, data: s.data[off:maskStart]}, masks: s.data[maskStart:end], index: int(index)}
+	return rollingRun{part: namePage{id: le.Uint16(b), count: count, data: s.data[off:end]}, index: int(index)}
 }
 
 func (s rollingSegmentMap) find(id uint16) int {
@@ -352,7 +342,7 @@ func (s rollingSegmentMap) find(id uint16) int {
 type Rolling struct {
 	dir       string
 	m         RollingManifest
-	width     int
+	route     [rollingIDs]uint16 // index in parts plus one; zero denotes absence
 	catalog   []rollingCatalogMap
 	base      []rollingRun
 	baseCount int
@@ -381,42 +371,17 @@ type rollingOverlay struct {
 	segment, run uint16
 }
 
-func rollingOwners(owners []string) (int, error) {
+func rollingOwners(owners []string) error {
 	if len(owners) < 1 || len(owners) > 64 {
-		return 0, fmt.Errorf("%w: expected 1–64 owners", errRolling)
+		return fmt.Errorf("%w: expected 1–64 owners", errRolling)
 	}
 	for i, id := range owners {
 		if id == "" || slices.Contains(owners[:i], id) {
-			return 0, fmt.Errorf("%w: empty or duplicate owner ID", errRolling)
+			return fmt.Errorf("%w: empty or duplicate owner ID", errRolling)
 		}
 	}
-	switch {
-	case len(owners) <= 8:
-		return 1, nil
-	case len(owners) <= 16:
-		return 2, nil
-	case len(owners) <= 32:
-		return 4, nil
-	default:
-		return 8, nil
-	}
+	return nil
 }
-
-func rollingMask(b []byte, width int) uint64 {
-	switch width {
-	case 1:
-		return uint64(b[0])
-	case 2:
-		return uint64(le.Uint16(b))
-	case 4:
-		return uint64(le.Uint32(b))
-	default:
-		return le.Uint64(b)
-	}
-}
-
-func (p *rollingRun) mask(i, width int) uint64 { return rollingMask(p.masks[i*width:], width) }
-
 func rollingMapFile(ctx context.Context, path string, minimum int64, want uint64) ([]byte, error) {
 	f, err := openRollingArtifact(path)
 	if err != nil {
@@ -430,7 +395,7 @@ func rollingMapFile(ctx context.Context, path string, minimum int64, want uint64
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: artifact %s is not a regular file", errRolling, filepath.Base(path))
 	}
-	if st.Size() < minimum || st.Size() > int64(psnMaxShardLength) {
+	if st.Size() < minimum || st.Size() > int64(pageMaxSize) {
 		return nil, fmt.Errorf("%w: artifact %s has invalid size %d bytes", errRolling, filepath.Base(path), st.Size())
 	}
 	data, err := mapFile(f, int(st.Size()))
@@ -498,11 +463,13 @@ func (r *Rolling) Reopen(ctx context.Context, m RollingManifest) (*Rolling, erro
 
 // privateManifest permits borrowing the manifest's slices and skipping the
 // recount: the manifest is the private result of applying the changes.
+// The builder releases the staged view's pages together with those of
+// the scanned predecessor after publication, not during the live scan.
 func openRolling(ctx context.Context, dir string, owners []string, m RollingManifest, previous *Rolling, privateManifest bool) (_ *Rolling, err error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	width, err := rollingOwners(owners)
+	err = rollingOwners(owners)
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +482,7 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 	if !privateManifest {
 		m = m.clone()
 	}
-	r := &Rolling{dir: dir, m: m, width: width}
+	r := &Rolling{dir: dir, m: m}
 	defer func() {
 		if err != nil {
 			_ = r.Close()
@@ -563,6 +530,9 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 		total += int(n)
 	}
 	r.base = make([]rollingRun, 0, total)
+	// Only a public manifest with segments may need base keys again for
+	// the union count.
+	recount := !privateManifest && len(m.Segments) != 0
 	var oldPart, oldSlice int
 	for i, c := range r.catalog {
 		if err := context.Cause(ctx); err != nil {
@@ -577,7 +547,7 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 				if int(run.part.count) > int(^uint(0)>>1)-r.baseCount {
 					return nil, errRolling
 				}
-				r.base = append(r.base, rollingRun{part: run.part, masks: run.masks, index: r.baseCount,
+				r.base = append(r.base, rollingRun{part: run.part, index: r.baseCount,
 					mapping: run.mapping.retain()})
 				r.baseCount += int(run.part.count)
 			}
@@ -607,7 +577,12 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 			if err = r.openBasePart(ctx, p, old, oldMeta); err != nil {
 				return nil, err
 			}
+			run := &r.base[len(r.base)-1]
+			if !privateManifest && !recount && run.mapping.refs.Load() == 1 {
+				adviseDontNeed(run.part.data)
+			}
 		}
+		adviseDontNeed(c.mapping.data)
 	}
 	r.segments = make([]rollingSegmentMap, 0, len(m.Segments))
 	for _, s := range m.Segments {
@@ -624,7 +599,7 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 		if openErr != nil {
 			return nil, openErr
 		}
-		r.segments = append(r.segments, rollingSegmentMap{data: data, width: width, mapping: newRollingMapping(data)})
+		r.segments = append(r.segments, rollingSegmentMap{data: data, mapping: newRollingMapping(data)})
 		if err = r.segments[len(r.segments)-1].validate(ctx, s.Count, len(m.Owners)); err != nil {
 			return nil, fmt.Errorf("rolling segment %s: %w", s.Name, err)
 		}
@@ -640,8 +615,33 @@ func openRolling(ctx context.Context, dir string, owners []string, m RollingMani
 		if count != int64(m.Count) {
 			return nil, fmt.Errorf("%w: manifest count %d, found %d", errRolling, m.Count, count)
 		}
+		// A standalone open only needs to discard newly verified pages.
+		if recount {
+			for i := range r.base {
+				if r.base[i].mapping.refs.Load() == 1 {
+					adviseDontNeed(r.base[i].part.data)
+				}
+			}
+		}
+		for i := range r.segments {
+			if r.segments[i].mapping.refs.Load() == 1 {
+				adviseDontNeed(r.segments[i].data)
+			}
+		}
 	}
 	return r, nil
+}
+
+// ReleasePages drops the pages touched by a full scan, including mappings
+// shared across views. Concurrent lookups can fault read-only pages back in
+// from the file cache. As with lookups, the caller must keep this view open.
+func (r *Rolling) ReleasePages() {
+	for i := range r.base {
+		adviseDontNeed(r.base[i].part.data)
+	}
+	for i := range r.segments {
+		adviseDontNeed(r.segments[i].data)
+	}
 }
 
 func (r *Rolling) openBasePart(ctx context.Context, p rollingPartMeta, old *rollingRun, oldMeta rollingPartMeta) error {
@@ -654,42 +654,25 @@ func (r *Rolling) openBasePart(ctx context.Context, p rollingPartMeta, old *roll
 	r.base = append(r.base, rollingRun{index: r.baseCount})
 	run := &r.base[len(r.base)-1]
 	if old != nil && p == oldMeta {
-		run.part, run.masks, run.mapping = old.part, old.masks, old.mapping.retain()
+		run.part, run.mapping = old.part, old.mapping.retain()
 		r.baseCount += int(p.count)
 		return nil
 	}
 	partName := p.partName()
-	data, err := rollingMapFile(ctx, filepath.Join(r.dir, partName), psnMinSize(p.count), p.partitionDigest)
+	data, err := rollingMapFile(ctx, filepath.Join(r.dir, partName), pageMinSize(p.count), p.partitionDigest)
 	if err != nil {
 		return fmt.Errorf("rolling partition %s: %w", partName, err)
 	}
-	run.part = psnPartition{id: p.id, count: p.count, data: data}
+	run.part = namePage{id: p.id, count: p.count, data: data}
 	run.mapping = newRollingMapping(data)
-	digest, err := run.part.checkedKeysDigest(ctx)
+	digest, err := run.part.check(ctx, len(r.m.Owners), nil)
 	if err != nil {
 		return fmt.Errorf("rolling partition %s: %w", partName, err)
 	}
 	if digest != p.keyDigest {
 		return fmt.Errorf("%w: key digest mismatch for %s", errRolling, partName)
 	}
-	maskName := p.maskName()
-	masks, err := rollingMapFile(ctx, filepath.Join(r.dir, maskName), 1, p.sidecarDigest)
-	if err != nil {
-		return err
-	}
-	run.masks, run.mapping.sidecar = masks, masks
-	if uint64(len(masks)) != uint64(p.count)*uint64(r.width) { //nolint:gosec // G115: width is 1, 2, 4, or 8.
-		return fmt.Errorf("%w: invalid sidecar %s", errRolling, maskName)
-	}
-	for j := range int(p.count) {
-		if j&1023 == 0 && ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		mask := run.mask(j, r.width)
-		if mask == 0 || mask>>len(r.m.Owners) != 0 {
-			return errRolling
-		}
-	}
+	run.part.accelerate()
 	r.baseCount += int(p.count)
 	return nil
 }
@@ -701,7 +684,7 @@ func (s *rollingSegmentMap) validate(ctx context.Context, count uint32, owners i
 	parts := le.Uint32(s.data[8:])
 	s.blocks, s.salt = le.Uint32(s.data[12:]), le.Uint32(s.data[16:])
 	s.parts = int(parts)
-	if parts > rollingIDs || s.blocks > rollingFilterBlocks(count) || (s.blocks == 0) != (count == 0) {
+	if uint64(count) > math.MaxInt || parts > rollingIDs || s.blocks > rollingFilterBlocks(count) || (s.blocks == 0) != (count == 0) {
 		return errRolling
 	}
 	start := uint64(rollingSegmentHeader) + (uint64(parts)+1)*rollingSegmentEntryBytes
@@ -717,40 +700,18 @@ func (s *rollingSegmentMap) validate(ctx context.Context, count uint32, owners i
 		return errRolling
 	}
 	var last uint16
-	var keys psnKeyValidator
 	for i := range s.parts {
 		b, next := s.entry(i), s.entry(i+1)
 		id := le.Uint16(b)
 		off, limit := uint64(le.Uint32(b[2:])), uint64(le.Uint32(next[2:]))
 		index, nextIndex := le.Uint32(b[6:]), le.Uint32(next[6:])
-		if (i > 0 && id <= last) || nextIndex <= index || nextIndex > count || limit <= off || limit > end {
-			return errRolling
-		}
-		n := nextIndex - index
-		if limit-off < uint64(psnMinSize(n))+uint64(n)*uint64(s.width) { //nolint:gosec // G115: block count and mask width are nonnegative.
+		if id >= rollingIDs || (i > 0 && id <= last) || nextIndex <= index || nextIndex > count || limit <= off || limit > end {
 			return errRolling
 		}
 		last = id
 		run := s.run(i)
-		if le.Uint32(run.part.data) != n {
-			return errRolling
-		}
-		keys.start(n)
-		for j := range n {
-			if j&1023 == 0 && ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			key := keys.next(&run.part, j)
-			if key == nil || run.mask(int(j), s.width)>>owners != 0 {
-				return errRolling
-			}
-			h := xxhash.Sum64(key)
-			if !s.mayContain(uint32(h>>32), rollingFilterBits(h)) {
-				return errRolling
-			}
-		}
-		if keys.pos != len(run.part.data) {
-			return errRolling
+		if _, err := run.part.check(ctx, owners, s); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -773,9 +734,6 @@ func (r *Rolling) index(ctx context.Context) error {
 	}
 	base := 0
 	for i := range rollingIDs {
-		if i&1023 == 0 && ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
 		if ids[i/64]&(1<<(i%64)) == 0 {
 			continue
 		}
@@ -788,12 +746,13 @@ func (r *Rolling) index(ctx context.Context) error {
 		through := r.m.Slices[r.sliceFor(id)].FoldedThrough
 		for j := len(r.segments) - 1; j >= 0 && r.m.Segments[j].Sequence > through; j-- {
 			if k := r.segments[j].find(id); k >= 0 {
-				r.overlay = append(r.overlay, rollingOverlay{uint16(j), uint16(k)}) //nolint:gosec // G115: fewer than 24 segments, at most 65536 partitions in each.
+				r.overlay = append(r.overlay, rollingOverlay{uint16(j), uint16(k)}) //nolint:gosec // G115: fewer than 24 segments, at most 256 partitions in each.
 			}
 		}
 		p.end = uint32(len(r.overlay)) //nolint:gosec // G115: at most one entry per partition per retained segment.
 		if p.base >= 0 || p.start != p.end {
 			r.parts = append(r.parts, p)
+			r.route[i] = uint16(len(r.parts)) //nolint:gosec // at most 256 partitions.
 		}
 	}
 	return context.Cause(ctx)
@@ -853,8 +812,8 @@ func (r *Rolling) overlayDelta(ctx context.Context, parts []rollingLookup) int64
 			if n&1023 == 0 && ctx.Err() != nil {
 				return 0
 			}
-			live := entry.run.mask(entry.index, r.width) != 0
-			inBase := hasBase && base.seek(entry.key)
+			live := entry.run.part.mask(entry.index) != 0
+			inBase := hasBase && base.seek(entry.code)
 			switch {
 			case live && !inBase:
 				delta++
@@ -864,20 +823,6 @@ func (r *Rolling) overlayDelta(ctx context.Context, parts []rollingLookup) int64
 		}
 	}
 	return delta
-}
-
-func rollingFindInPart(part *psnPartition, key []byte) int {
-	block := sort.Search(psnBlockCount(part.count), func(i int) bool {
-		return bytes.Compare(part.firstInBlock(i), key) > 0
-	}) - 1
-	if block < 0 {
-		return -1
-	}
-	i := part.findInBlock(block, key)
-	if i < 0 {
-		return -1
-	}
-	return block*psnBlock + i
 }
 
 // OwnerCounts returns the unique live key counts in manifest owner order.
@@ -909,7 +854,18 @@ func (r *Rolling) IterateOwner(ctx context.Context, owner string, visit func([]b
 	if i < 0 {
 		return fmt.Errorf("%w: unknown owner %q", errRolling, owner)
 	}
-	return r.walkRollingOwners(ctx, uint64(1)<<i, func(key []byte, _ uint64) error { return visit(key) })
+	return r.walkRollingOwners(ctx, uint64(1)<<i, visitNames(visit))
+}
+
+func visitNames(visit func([]byte) error) func([]byte, uint64) error {
+	var buf [MaxKey]byte
+	return func(code []byte, _ uint64) error {
+		name, ok := appendName(buf[:0], code)
+		if !ok {
+			return errRolling
+		}
+		return visit(name)
+	}
 }
 
 func (r *Rolling) walkRollingOwners(ctx context.Context, owners uint64, visit func([]byte, uint64) error) error {
@@ -923,8 +879,8 @@ func (r *Rolling) walkRollingOwners(ctx context.Context, owners uint64, visit fu
 			if n&1023 == 0 && ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
-			if mask := key.run.mask(key.index, r.width) & owners; mask != 0 {
-				if err := visit(key.key, mask); err != nil {
+			if mask := key.run.part.mask(key.index) & owners; mask != 0 {
+				if err := visit(key.code, mask); err != nil {
 					return err
 				}
 			}
@@ -936,15 +892,48 @@ func (r *Rolling) walkRollingOwners(ctx context.Context, owners uint64, visit fu
 // OwnerMask reports which owners, in RollingOptions.Owners order, list key in
 // the live view. The exact lookup does not allocate or normalize the key.
 func (r *Rolling) OwnerMask(key []byte) uint64 {
-	if len(key) > MaxKey {
+	if len(key) == 0 || len(key) > MaxKey || bytes.IndexByte(key, '\n') >= 0 {
 		return 0
 	}
-	id := psnID(key)
-	i := sort.Search(len(r.parts), func(i int) bool { return r.parts[i].id >= id })
-	if i == len(r.parts) || r.parts[i].id != id {
+	if len(key) <= 96 {
+		var small [256]byte
+		return r.codeMask(appendCode(small[:0], key))
+	}
+	var buf [maxCode]byte
+	return r.codeMask(appendCode(buf[:0], key))
+}
+
+// Match visits each enclosing name and its wildcard, except that a wildcard
+// never matches its own parent. The callback receives the suffix offset in name,
+// whether to prepend "*.", and the stored membership mask (possibly zero).
+func (r *Rolling) Match(name []byte, accept func(offset int, wildcard bool, mask uint64) bool) bool {
+	var q queryCodes
+	if len(name) <= 96 {
+		var buf [256]byte
+		q = newQueryCodes(name, buf[:])
+	} else {
+		var buf [maxCode + 5]byte
+		q = newQueryCodes(name, buf[:])
+	}
+	for {
+		off, exact := q.next()
+		if exact == nil {
+			return false
+		}
+		if accept(off, false, r.lookup(exact, false)) || off != 0 && accept(off, true, r.lookup(q.wildcard(), true)) {
+			return true
+		}
+	}
+}
+
+func (r *Rolling) codeMask(key []byte) uint64 { return r.lookup(key, false) }
+
+func (r *Rolling) lookup(key []byte, wildcard bool) uint64 {
+	i := r.route[key[0]]
+	if i == 0 {
 		return 0
 	}
-	p := r.parts[i]
+	p := r.parts[i-1]
 	if p.start != p.end {
 		h := xxhash.Sum64(key)
 		blockHash, bits := uint32(h>>32), rollingFilterBits(h)
@@ -954,15 +943,18 @@ func (r *Rolling) OwnerMask(key []byte) uint64 {
 				continue
 			}
 			run := s.run(int(o.run))
-			if index := rollingFindInPart(&run.part, key); index >= 0 {
-				return run.mask(index, r.width)
+			if index := run.part.find(key); index >= 0 {
+				return run.part.mask(index)
 			}
 		}
 	}
 	if p.base >= 0 {
 		run := &r.base[p.base]
-		if index := rollingFindInPart(&run.part, key); index >= 0 {
-			return run.mask(index, r.width)
+		if len(key) < run.part.shortest || wildcard && !run.part.wildcards {
+			return 0
+		}
+		if index := run.part.find(key); index >= 0 {
+			return run.part.mask(index)
 		}
 	}
 	return 0
@@ -974,8 +966,7 @@ func (r *Rolling) Files(keep map[string]bool) {
 	for i, c := range r.catalog {
 		keep[r.m.Slices[i].Catalog.Name] = true
 		for j := range c.count {
-			p, m := c.entry(j).names()
-			keep[p], keep[m] = true, true
+			keep[c.entry(j).partName()] = true
 		}
 	}
 	for _, s := range r.m.Segments {
