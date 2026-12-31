@@ -65,11 +65,15 @@ func newRandomQFloodFixture(tb testing.TB, signed bool) *randomQFloodFixture {
 		},
 	}
 
+	// A query that times out is sent again and counted again. On loopback only
+	// a stalled machine is that slow, so allow for one much longer than usual.
+	const netTimeout = 30 * time.Second
+
 	cfg := &config.Config{
 		DNSSEC:               "on",
 		Maxdepth:             30,
 		MaxConcurrentQueries: 16,
-		Timeout:              config.Duration{Duration: time.Second},
+		Timeout:              config.Duration{Duration: netTimeout},
 	}
 	fixture.resolver = &Resolver{
 		cfg:             cfg,
@@ -77,7 +81,7 @@ func newRandomQFloodFixture(tb testing.TB, signed bool) *randomQFloodFixture {
 		rootServers:     fixture.servers,
 		dnssec:          true,
 		rootKeys:        []dns.RR{key},
-		netTimeout:      time.Second,
+		netTimeout:      netTimeout,
 		sfGroup:         NewSingleflightWrapper(),
 		circuitBreaker:  newCircuitBreaker(),
 		maxConcurrent:   make(chan struct{}, cfg.MaxConcurrentQueries),
