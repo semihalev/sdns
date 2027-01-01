@@ -22,7 +22,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const version = "1.9.4"
+const version = "1.9.5"
 
 var (
 	cfgPath    string
