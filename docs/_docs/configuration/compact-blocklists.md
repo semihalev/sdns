@@ -85,8 +85,8 @@ skipped without dropping the others in its row.
 Files saved by the map backend count as local rules too. Check for old copies
 before switching, or they can keep blocking entries that the remote feed has
 removed. This includes `*.tmp` downloads that sdns 1.9.4 or older left behind
-when it was stopped. Newer versions keep unfinished files in the `.sdns-tmp`
-subfolder, which compact mode does not read.
+when it was stopped. Newer versions keep unfinished files in a subfolder that
+sdns creates and marks as its own, which compact mode does not read.
 
 First install serves local and configured rules while remote feeds are
 downloaded in the background. On later starts sdns opens the checkpoint

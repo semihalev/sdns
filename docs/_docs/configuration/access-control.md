@@ -147,10 +147,12 @@ RPZ runs after the blocklist in the chain and is the richer of the two.
 
 `blocklistdir` is deprecated; the directory `blacklists` is created under
 `directory` automatically. sdns loads every list you put there, whatever its
-name, and saves API edits in the file `local`. Its subfolder `.sdns-tmp` is
-reserved for unfinished downloads and saves and is emptied at startup. A `*.tmp`
-file outside it may be an unfinished download of sdns 1.9.4 or older; sdns no
-longer deletes such files, so remove it if it is not yours.
+name, and saves API edits in the file `local`. It keeps unfinished downloads and
+saves in a subfolder it creates there, named `.sdns-tmp-` and a number, with the
+marker file `.sdns-owned` inside. sdns does not load lists from that subfolder
+and removes it at the next start. It never deletes other files or folders, so a
+`*.tmp` file left behind by sdns 1.9.4 or older stays and is loaded; remove it
+if it is not yours.
 
 ## Local answers from a hosts file
 

@@ -26,11 +26,28 @@ func mapFixture(cfg *config.Config) *BlockList {
 	return b
 }
 
-func checkNoUnfinishedFiles(t *testing.T, root string) {
+// checkNoUnfinishedFiles wants the given number of folders for unfinished
+// files, with nothing but the marker inside.
+func checkNoUnfinishedFiles(t *testing.T, root string, folders int) {
 	t.Helper()
-	files, err := os.ReadDir(filepath.Join(root, unfinishedDir))
-	if !os.IsNotExist(err) && (err != nil || len(files) != 0) {
-		t.Fatalf("unfinished files %v, error %v", files, err)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := 0
+	for _, e := range entries {
+		dir := filepath.Join(root, e.Name())
+		if !isUnfinishedDir(dir) {
+			continue
+		}
+		owned++
+		files, err := os.ReadDir(dir)
+		if err != nil || len(files) != 1 {
+			t.Errorf("%s: got %v, error %v; want only the marker", dir, files, err)
+		}
+	}
+	if owned != folders {
+		t.Errorf("got %d folders for unfinished files, want %d", owned, folders)
 	}
 }
 
@@ -97,7 +114,7 @@ func Test_UpdateBlocklists(t *testing.T) {
 			t.Errorf("%s was served by the working list but is not blocked", blocked)
 		}
 	}
-	checkNoUnfinishedFiles(t, cfg.BlockListDir)
+	checkNoUnfinishedFiles(t, cfg.BlockListDir, 1)
 	if err := b.readBlocklists(); err != nil {
 		t.Fatalf("read blocklists: %v", err)
 	}
@@ -106,10 +123,34 @@ func Test_UpdateBlocklists(t *testing.T) {
 	}
 }
 
+func TestDownloadedListsKeepScanOrder(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := "example.org"
+		if r.URL.Path == "/child" {
+			name = "ads.example.org"
+		}
+		_, _ = io.WriteString(w, name)
+	})
+	first, last := httptest.NewServer(handler), httptest.NewServer(handler)
+	defer first.Close()
+	defer last.Close()
+	if fileNameForHost(first.Listener.Addr().String()) > fileNameForHost(last.Listener.Addr().String()) {
+		first, last = last, first
+	}
+	b := mapFixture(&config.Config{BlockListDir: t.TempDir(), BlockLists: []string{last.URL + "/parent", first.URL + "/child"}})
+	b.fetchBlocklist()
+	if !b.Remove("example.org") {
+		t.Fatal("parent not loaded")
+	}
+	if !b.Exists("ads.example.org") {
+		t.Error("removing the parent also removed a name with its own row")
+	}
+}
+
 func TestBlockListPersistLocal(t *testing.T) {
 	dir := t.TempDir()
 	b := mapFixture(&config.Config{BlockListDir: dir})
-	if !b.Set("api.test") {
+	if !b.Set("api.test") || !b.Set("second.test") {
 		t.Fatal("API add refused")
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "local")); err != nil || !strings.Contains(string(data), "\napi.test.\n") { //nolint:gosec // G304 - test temp file
@@ -120,11 +161,11 @@ func TestBlockListPersistLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range files {
-		if f.Name() != "local" && f.Name() != unfinishedDir {
+		if f.Name() != "local" && !isUnfinishedDir(filepath.Join(dir, f.Name())) {
 			t.Errorf("unexpected file %q", f.Name())
 		}
 	}
-	checkNoUnfinishedFiles(t, dir)
+	checkNoUnfinishedFiles(t, dir, 1)
 }
 
 // TestFileNameForHost pins that a host is turned into something every

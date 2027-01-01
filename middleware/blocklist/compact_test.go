@@ -1800,9 +1800,14 @@ func TestCompactGzipFeedWithSkippedRow(t *testing.T) {
 	const secret = "private-token"
 	cfg := compactConfig(t)
 	cfg.BlockLists = []string{"https://feed.test/list?token=" + secret}
-	var logs bytes.Buffer
+	// Refreshes of other tests may still log in the background.
+	logs, err := os.CreateTemp(t.TempDir(), "feed-log-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = logs.Close() }()
 	logger := zlog.NewStructured()
-	logger.SetWriter(&logs)
+	logger.SetWriter(logs)
 	logger.SetLevel(zlog.LevelWarn)
 	defer zlog.SetDefault(zlog.Default())
 	zlog.SetDefault(logger)
@@ -1823,7 +1828,11 @@ func TestCompactGzipFeedWithSkippedRow(t *testing.T) {
 	if !body.closed {
 		t.Error("feed response still open")
 	}
-	if got := logs.String(); strings.Contains(got, secret) || !strings.Contains(got, compactSourceID(cfg.BlockLists[0])) {
+	got, err := os.ReadFile(logs.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), secret) || !strings.Contains(string(got), compactSourceID(cfg.BlockLists[0])) {
 		t.Errorf("warning must name the feed's ID, not its URL: %s", got)
 	}
 }
@@ -1870,20 +1879,35 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 				cfg = &config.Config{BlockListDir: t.TempDir()}
 			}
 			writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
-			if err := os.MkdirAll(filepath.Join(cfg.BlockListDir, "sub", unfinishedDir), 0o700); err != nil {
-				t.Fatal(err)
-			}
 			rules := map[string]string{
 				"local.tmp.123":               "save.test",
 				"mine.1.tmp":                  "mine.test",
 				"list-0123456789ab.1.tmp":     "list.test",
 				"sub/list-0123456789ab.1.tmp": "sub.test",
-				"sub/.sdns-tmp/x":             "nested.test",
+				// Folders sdns did not create, whatever their names.
+				".sdns-tmp/operator.hosts":   "operator.test",
+				".sdns-tmp/local.tmp.1":      "temporary.test",
+				".sdns-tmp-1/operator.hosts": "unmarked.test",
+				".sdns-tmp-2/.sdns-owned":    "marker.test",
+				"sub/.sdns-tmp-3/x":          "nested.test",
+				".sdns-tmp-4/x":              "copied.test",
 			}
 			for name, rule := range rules {
-				if err := os.WriteFile(filepath.Join(cfg.BlockListDir, name), []byte(rule), 0o600); err != nil {
+				path := filepath.Join(cfg.BlockListDir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(path, []byte(rule), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Only a folder directly in the list directory can belong to sdns.
+			if err := markUnfinishedDir(filepath.Join(cfg.BlockListDir, "sub", ".sdns-tmp-3")); err != nil {
+				t.Fatal(err)
+			}
+			// A copied or renamed folder keeps the marker of the original.
+			if err := os.WriteFile(filepath.Join(cfg.BlockListDir, ".sdns-tmp-4", unfinishedMarker), []byte(unfinishedText(".sdns-tmp-5")), 0o600); err != nil {
+				t.Fatal(err)
 			}
 			feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, "shop.test") // the start of shop.test.bad
@@ -1894,9 +1918,9 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			dir := filepath.Join(cfg.BlockListDir, unfinishedDir)
-			if filepath.Dir(download) != dir {
-				t.Fatalf("download %q outside %q", download, dir)
+			dir := filepath.Dir(download)
+			if filepath.Dir(dir) != cfg.BlockListDir || !isUnfinishedDir(dir) {
+				t.Fatalf("download %q is not in a marked folder of the list directory", download)
 			}
 			if err := os.WriteFile(filepath.Join(dir, "local.tmp.1"), []byte("partial.test"), 0o600); err != nil {
 				t.Fatal(err)
@@ -1915,8 +1939,17 @@ func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
 			if compact {
 				check(compactFixture(t, cfg))
 			} else {
-				check(mapFixture(cfg))
-				checkNoUnfinishedFiles(t, cfg.BlockListDir)
+				b := mapFixture(cfg)
+				check(b)
+				checkNoUnfinishedFiles(t, cfg.BlockListDir, 0)
+				// Also skip files that are unfinished while sdns runs.
+				if _, err := b.downloadBlocklist(feed.URL, "feed.1.tmp"); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.readBlocklists(); err != nil {
+					t.Fatal(err)
+				}
+				check(b)
 				check(mapFixture(cfg))
 			}
 		})

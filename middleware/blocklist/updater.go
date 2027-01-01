@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/semihalev/sdns/internal/atomicfile"
 	"github.com/semihalev/zlog/v2"
 )
 
@@ -74,17 +76,118 @@ var (
 // stopping a runaway or hostile remote from filling disk.
 const maxBlocklistBytes = 200 << 20
 
-// unfinishedDir is reserved for sdns in the list directory. It holds unfinished
-// downloads and saves, and is emptied at startup. Being inside the list
-// directory keeps the final rename of a save on one filesystem.
-const unfinishedDir = ".sdns-tmp"
+// sdns keeps unfinished downloads and saves in a folder it creates in the list
+// directory, where a finished save can be renamed into place. Only the marker
+// shows that sdns created a folder. Any other folder is the user's, whatever
+// its name: it is loaded and never changed.
+const (
+	unfinishedPrefix = ".sdns-tmp-"
+	unfinishedMarker = ".sdns-owned"
+)
 
+// unfinishedText is the marker's content. It names the folder, so the marker in
+// a renamed or copied folder is not valid. It is a comment, so a cut-off marker
+// adds no rules.
+func unfinishedText(dir string) string {
+	return "# sdns keeps unfinished blocklist files in " + filepath.Base(dir) + " and removes this folder at startup.\n"
+}
+
+// isUnfinishedDir reports whether sdns created dir, an entry of the list
+// directory, for unfinished files.
+func isUnfinishedDir(dir string) bool {
+	if !strings.HasPrefix(filepath.Base(dir), unfinishedPrefix) {
+		return false
+	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return false
+	}
+	marker, want := filepath.Join(dir, unfinishedMarker), unfinishedText(dir)
+	info, err := os.Lstat(marker)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(want)) {
+		return false
+	}
+	text, err := os.ReadFile(marker) //nolint:gosec // G304 - path in the configured list directory
+	return err == nil && string(text) == want
+}
+
+// ensureUnfinishedDir returns the folder for unfinished files. A new one is
+// marked before anything else is written to it.
 func (b *BlockList) ensureUnfinishedDir() (string, error) {
-	dir := filepath.Join(b.cfg.BlockListDir, unfinishedDir)
-	if err := os.Mkdir(dir, 0750); err != nil && !os.IsExist(err) {
+	b.unfinishedMu.Lock()
+	defer b.unfinishedMu.Unlock()
+	if b.unfinished != "" && isUnfinishedDir(b.unfinished) {
+		return b.unfinished, nil
+	}
+	dir, err := os.MkdirTemp(b.cfg.BlockListDir, unfinishedPrefix+"*")
+	if err != nil {
 		return "", err
 	}
+	if err := markUnfinishedDir(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	b.unfinished = dir
 	return dir, nil
+}
+
+// markUnfinishedDir syncs the marker and its folder, so a power cut does not
+// keep an unfinished file but lose the marker. Not every filesystem can sync a
+// folder or change its mode, so those two steps may fail.
+func markUnfinishedDir(dir string) error {
+	// Compact mode may run as another user and has to recognize the folder.
+	_ = os.Chmod(dir, 0755) //nolint:gosec // G302 - the files inside keep their own modes
+
+	f, err := os.OpenFile(filepath.Join(dir, unfinishedMarker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644) //nolint:gosec // G302, G304 - marker without private data
+	if err != nil {
+		return err
+	}
+	_ = f.Chmod(0644) // whatever the umask
+	_, err = f.WriteString(unfinishedText(dir))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	_ = atomicfile.SyncDir(dir)
+	return err
+}
+
+// cleanUnfinished removes the folders that stopped processes left behind.
+func (b *BlockList) cleanUnfinished() {
+	entries, err := os.ReadDir(b.cfg.BlockListDir)
+	if err != nil {
+		return // reported when the lists are read
+	}
+	for _, e := range entries {
+		dir := filepath.Join(b.cfg.BlockListDir, e.Name())
+		if !isUnfinishedDir(dir) {
+			continue
+		}
+		// Read-only list directories can still serve local rules.
+		if err := removeUnfinishedDir(dir); err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+			zlog.Warn("Unfinished blocklist cleanup failed", "dir", dir, "error", err.Error())
+		}
+	}
+}
+
+// removeUnfinishedDir removes the marker last. Without it, files left by an
+// interrupted cleanup would be loaded as the user's.
+func removeUnfinishedDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() == unfinishedMarker {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	_ = atomicfile.SyncDir(dir)
+	return os.RemoveAll(dir)
 }
 
 // loadInitial applies configured whitelist/blocklist entries and
@@ -107,11 +210,7 @@ func (b *BlockList) loadInitial() {
 	}
 
 	if _, err := os.Stat(b.cfg.BlockListDir); err == nil {
-		dir := filepath.Join(b.cfg.BlockListDir, unfinishedDir)
-		// Read-only list directories can still serve local rules.
-		if err := os.RemoveAll(dir); err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
-			zlog.Warn("Unfinished blocklist cleanup failed", "dir", dir, "error", err.Error())
-		}
+		b.cleanUnfinished()
 		if err := b.readBlocklists(); err != nil {
 			zlog.Warn("Read local blocklists failed", "dir", b.cfg.BlockListDir, "error", err.Error())
 		}
@@ -261,6 +360,9 @@ func (b *BlockList) fetchBlocklist() {
 	}
 
 	wg.Wait()
+	// A name is skipped if its parent is already blocked, so the order matters
+	// once the parent is removed. Keep the order of a directory scan.
+	slices.Sort(downloads)
 	for _, path := range downloads {
 		if path == "" {
 			continue
@@ -282,7 +384,7 @@ func (b *BlockList) readBlocklists() error {
 		return nil
 	}
 
-	unfinished := filepath.Join(b.cfg.BlockListDir, unfinishedDir)
+	root := filepath.Clean(b.cfg.BlockListDir)
 	err := filepath.Walk(b.cfg.BlockListDir, func(path string, f os.FileInfo, walkErr error) error {
 		// When Walk reports an error (unreadable dir, concurrent
 		// removal, permission flip), f may be nil. Log and skip
@@ -295,13 +397,10 @@ func (b *BlockList) readBlocklists() error {
 		if f == nil {
 			return nil
 		}
-		if path == unfinished {
-			if f.IsDir() {
+		if f.IsDir() {
+			if path != b.cfg.BlockListDir && filepath.Dir(path) == root && b.skipUnfinishedDir(path) {
 				return filepath.SkipDir
 			}
-			return nil
-		}
-		if f.IsDir() {
 			return nil
 		}
 		return b.readBlocklist(path)
@@ -314,6 +413,13 @@ func (b *BlockList) readBlocklists() error {
 	zlog.Info("Blocked domains loaded", "total", b.Length())
 
 	return nil
+}
+
+// skipUnfinishedDir waits for a folder being created to get its marker.
+func (b *BlockList) skipUnfinishedDir(dir string) bool {
+	b.unfinishedMu.Lock()
+	defer b.unfinishedMu.Unlock()
+	return isUnfinishedDir(dir)
 }
 
 func (b *BlockList) readBlocklist(path string) error {

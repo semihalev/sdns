@@ -743,15 +743,15 @@ func walkCompactFeedLocal(ctx context.Context, dir, state string, l *compactFeed
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			child := filepath.Join(path, name)
 			// Unfinished downloads and saves of map mode.
-			if name == unfinishedDir && path == root {
+			if path == root && isUnfinishedDir(child) {
 				continue
 			}
 			cost := len(path) + 1 + compactFeedKeyCost(name)
 			if err := l.reserve(cost); err != nil {
 				return err
 			}
-			child := filepath.Join(path, name)
 			info, err := os.Lstat(child)
 			if err == nil {
 				err = walk(child, info)
