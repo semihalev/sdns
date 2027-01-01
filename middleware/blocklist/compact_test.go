@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -1116,7 +1117,7 @@ func TestRollingRefreshAdmission(t *testing.T) {
 					return compactAdmissionDisk{available: compactDeviceReserve + compactManifestAllowance, capacity: 128 << 20, block: 4096}, nil
 				}
 			case "RAM":
-				c.admissionObserver.memory = func() (uint64, error) { return compactDeviceReserve - 1, nil }
+				c.admissionObserver.memory = func() (uint64, error) { return rollingInstallWorkspace - 1, nil }
 			case "rebuild":
 				if !b.Set("manual.test") || !b.Remove("masked.test") {
 					t.Fatal("cannot create API overrides")
@@ -1127,7 +1128,7 @@ func TestRollingRefreshAdmission(t *testing.T) {
 				ample := c.admissionObserver.memory
 				c.admissionObserver.memory = func() (uint64, error) {
 					c.admissionObserver.memory = ample // refuse delta admission only
-					return compactDeviceReserve - 1, nil
+					return rollingRefreshWorkspace - 1, nil
 				}
 			}
 			before := c.manifest.Rolling
@@ -1412,6 +1413,20 @@ func testCompactMigrationRetry(t *testing.T, refuseReopen bool) {
 		if !c.contains([]byte("added.example.")) || c.contains([]byte("removed.example.")) || !c.contains([]byte("pending.example.")) || c.contains([]byte("high.example.")) || !c.contains([]byte("z1.example.")) {
 			t.Fatalf("pass %d: lost API edits or cached rules", pass)
 		}
+		if pass == 2 {
+			// The converted store was built from an empty list directory, but
+			// by a version that read rows differently.
+			b.cfg = compactConfig(t)
+			if e = os.Mkdir(b.cfg.BlockListDir, 0o700); e != nil {
+				t.Fatal(e)
+			}
+			if e = b.refreshCompact(false); e != nil {
+				t.Fatal(e)
+			}
+			if c.contains([]byte("local.example.")) {
+				t.Fatal("unchanged local files were not read again after the upgrade")
+			}
+		}
 		if e = c.cleanupCompactFiles(false); e != nil {
 			t.Fatal(e)
 		}
@@ -1669,6 +1684,275 @@ func TestCompactColdStartDoesNotRetryPartialFeedFailure(t *testing.T) {
 	rollingExpect(t, b, true, "remote.test")
 	if bad, good := failed.Load(), healthy.Load(); bad != 1 || good != 1 {
 		t.Errorf("feed requests: failed = %d, healthy = %d; want one each", bad, good)
+	}
+}
+
+type compactFeedTransport func(*http.Request) (*http.Response, error)
+
+func (f compactFeedTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCompactRefreshSchedule(t *testing.T) {
+	const down, cut, mislabeled = "down", "cut.test\n", "text.test\n"
+	for _, tc := range []struct {
+		name            string
+		interval        time.Duration
+		stored          string // both feeds, before this start
+		one, two        []string
+		want            []int // seconds of each pass
+		present, absent string
+	}{
+		{"outage", 0, "", []string{down}, []string{down}, []int{1, 2, 4, 8, 16, 32, 64}, "local.test", "cut.test"},
+		{"broken download", 0, "", []string{cut, "whole.test\n"}, []string{"good.test\n"}, []int{1, 2}, "whole.test", "cut.test"},
+		{"broken download then outage", 0, "", []string{cut, down, "whole.test\n"}, []string{down}, []int{1, 2, 4}, "whole.test", "cut.test"},
+		{"mislabeled gzip", 0, "", []string{mislabeled}, []string{"good.test\n"}, []int{1}, "good.test", "text.test"},
+		{"shrink", 0, "a.test\nb.test\nc.test\n", []string{"a.test\n"}, []string{"a.test\n"}, []int{1, 61}, "a.test", "b.test"},
+		{"shrink then outage", 0, "a.test\nb.test\nc.test\n", []string{"a.test\n", down, "a.test\n"}, []string{"a.test\n", down, "a.test\n"}, []int{1, 61, 62, 122}, "a.test", "b.test"},
+		{"shrink beside broken download", 24 * time.Hour, "a.test\nb.test\nc.test\n", []string{"a.test\n"}, []string{cut, "a.test\n"}, []int{1, 61}, "a.test", "cut.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := compactConfig(t)
+			cfg.BlockLists = []string{"https://feed.test/one", "https://feed.test/two"}
+			cfg.BlocklistRefreshInterval.Duration = tc.interval
+			writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+			defer func(client *http.Client) { compactHTTPClient = client }(compactHTTPClient)
+			synctest.Test(t, func(t *testing.T) {
+				var start time.Time
+				var passes []int
+				compactHTTPClient = &http.Client{Transport: compactFeedTransport(func(r *http.Request) (*http.Response, error) {
+					body := tc.stored
+					if !start.IsZero() {
+						// Feeds are not fetched in the order they are configured.
+						if now := int(time.Since(start) / time.Second); len(passes) == 0 || passes[len(passes)-1] != now {
+							passes = append(passes, now)
+						}
+						replies := tc.two
+						if r.URL.Path == "/one" {
+							replies = tc.one
+						}
+						body = replies[min(len(passes), len(replies))-1]
+					}
+					if body == down {
+						return nil, syscall.ECONNREFUSED
+					}
+					reply := &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{}, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}
+					switch body {
+					case cut:
+						reply.Body = io.NopCloser(io.MultiReader(strings.NewReader(body), iotest.ErrReader(io.ErrUnexpectedEOF)))
+					case mislabeled:
+						reply.Header.Set("Content-Encoding", "gzip")
+					}
+					return reply, nil
+				})}
+				b := &BlockList{cfg: cfg, w: map[string]bool{}}
+				if tc.stored == "" {
+					if _, err := b.initCompact(compactTestAdmission()); err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = b.Close() }()
+				} else {
+					b = reopenCompactFixture(t, compactFixture(t, cfg))
+				}
+				start = time.Now()
+				time.AfterFunc(10*time.Minute, b.compact.cancelRefresh)
+				b.runCompactRefresh()
+				if !slices.Equal(passes, tc.want) {
+					t.Errorf("passes at %v seconds, want %v", passes, tc.want)
+				}
+				rollingExpect(t, b, true, tc.present)
+				rollingExpect(t, b, false, tc.absent)
+			})
+		})
+	}
+}
+
+func TestCompactChangingShrinkKeepsInterval(t *testing.T) {
+	cfg := compactConfig(t)
+	cfg.BlockLists = []string{"https://feed.test/list"}
+	cfg.BlocklistRefreshInterval.Duration = time.Minute
+	defer func(client *http.Client) { compactHTTPClient = client }(compactHTTPClient)
+	synctest.Test(t, func(t *testing.T) {
+		replies := []string{"a.test\nb.test\nc.test\n", "a.test\n", "b.test\n", "b.test\n"}
+		compactHTTPClient = &http.Client{Transport: compactFeedTransport(func(r *http.Request) (*http.Response, error) {
+			body := replies[0]
+			replies = replies[1:]
+			return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{}, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		b := reopenCompactFixture(t, compactFixture(t, cfg))
+		// A second, different shrink should not delay the third pass.
+		time.AfterFunc(130*time.Second, b.compact.cancelRefresh)
+		b.runCompactRefresh()
+		rollingExpect(t, b, true, "b.test")
+		rollingExpect(t, b, false, "a.test", "c.test")
+	})
+}
+
+type compactTrackedBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *compactTrackedBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestCompactGzipFeedWithSkippedRow(t *testing.T) {
+	const secret = "private-token"
+	cfg := compactConfig(t)
+	cfg.BlockLists = []string{"https://feed.test/list?token=" + secret}
+	// Refreshes of other tests may still log in the background.
+	logs, err := os.CreateTemp(t.TempDir(), "feed-log-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = logs.Close() }()
+	logger := zlog.NewStructured()
+	logger.SetWriter(logs)
+	logger.SetLevel(zlog.LevelWarn)
+	defer zlog.SetDefault(zlog.Default())
+	zlog.SetDefault(logger)
+
+	var data bytes.Buffer
+	z := gzip.NewWriter(&data)
+	_, _ = io.WriteString(z, "! comment\nkept.test\n")
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body := &compactTrackedBody{Reader: &data}
+	defer func(client *http.Client) { compactHTTPClient = client }(compactHTTPClient)
+	compactHTTPClient = &http.Client{Transport: compactFeedTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Request: r, Header: http.Header{"Content-Encoding": {"GZip"}}, ContentLength: int64(data.Len()), Body: body}, nil
+	})}
+	b := compactFixture(t, cfg)
+	rollingExpect(t, b, true, "kept.test")
+	if !body.closed {
+		t.Error("feed response still open")
+	}
+	got, err := os.ReadFile(logs.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), secret) || !strings.Contains(string(got), compactSourceID(cfg.BlockLists[0])) {
+		t.Errorf("warning must name the feed's ID, not its URL: %s", got)
+	}
+}
+
+func TestCompactParallelLocalReplacement(t *testing.T) {
+	old := runtime.GOMAXPROCS(3) // two diff workers
+	defer runtime.GOMAXPROCS(old)
+	cfg := compactConfig(t)
+	writeCompactLocal(t, cfg.BlockListDir, "old.example.com\nold.example.org\n")
+	b := compactFixture(t, cfg)
+	writeCompactLocal(t, cfg.BlockListDir, "a.example.com\nz.example.com\na.example.org\nz.example.org\n")
+	if err := b.refreshRolling(false); err != nil {
+		t.Fatal(err)
+	}
+	rollingExpect(t, b, false, "old.example.com", "old.example.org")
+	rollingExpect(t, b, true, "a.example.com", "z.example.com", "a.example.org", "z.example.org")
+}
+
+func TestCompactDiffInTightWorkspace(t *testing.T) {
+	b := compactFixture(t, compactConfig(t))
+	// Key 17 needs both a larger byte buffer and more spans. Neither
+	// allocation can take all the remaining space.
+	suffix := strings.Repeat("a", 16) + ".example.\n"
+	body := strings.Repeat("a."+suffix+"b."+suffix, 9)
+	change, err := b.compact.base.BeginRefresh(800, nil).Diff(t.Context(), compactRollingLocalOwner, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := change.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if change.Adds != 2 {
+		t.Fatalf("got %d additions, want 2", change.Adds)
+	}
+}
+
+func TestUnfinishedFilesAreNotLoaded(t *testing.T) {
+	for _, compact := range []bool{true, false} {
+		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
+			var cfg *config.Config
+			if compact {
+				cfg = compactConfig(t)
+			} else {
+				cfg = &config.Config{BlockListDir: t.TempDir()}
+			}
+			writeCompactLocal(t, cfg.BlockListDir, "local.test\n")
+			rules := map[string]string{
+				"local.tmp.123":               "save.test",
+				"mine.1.tmp":                  "mine.test",
+				"list-0123456789ab.1.tmp":     "list.test",
+				"sub/list-0123456789ab.1.tmp": "sub.test",
+				// Folders sdns did not create, whatever their names.
+				".sdns-tmp/operator.hosts":   "operator.test",
+				".sdns-tmp/local.tmp.1":      "temporary.test",
+				".sdns-tmp-1/operator.hosts": "unmarked.test",
+				".sdns-tmp-2/.sdns-owned":    "marker.test",
+				"sub/.sdns-tmp-3/x":          "nested.test",
+				".sdns-tmp-4/x":              "copied.test",
+			}
+			for name, rule := range rules {
+				path := filepath.Join(cfg.BlockListDir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(rule), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Only a folder directly in the list directory can belong to sdns.
+			if err := markUnfinishedDir(filepath.Join(cfg.BlockListDir, "sub", ".sdns-tmp-3")); err != nil {
+				t.Fatal(err)
+			}
+			// A copied or renamed folder keeps the marker of the original.
+			if err := os.WriteFile(filepath.Join(cfg.BlockListDir, ".sdns-tmp-4", unfinishedMarker), []byte(unfinishedText(".sdns-tmp-5")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "shop.test") // the start of shop.test.bad
+			}))
+			defer feed.Close()
+			// A process that stops here leaves the download behind.
+			download, err := (&BlockList{cfg: cfg}).downloadBlocklist(feed.URL, fileNameForHost("feed.test")+".1.tmp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Dir(download)
+			if filepath.Dir(dir) != cfg.BlockListDir || !isUnfinishedDir(dir) {
+				t.Fatalf("download %q is not in a marked folder of the list directory", download)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "local.tmp.1"), []byte("partial.test"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			check := func(b *BlockList) {
+				t.Helper()
+				rollingExpect(t, b, true, "local.test")
+				rollingExpect(t, b, false, "shop.test", "partial.test")
+				for name, rule := range rules {
+					rollingExpect(t, b, true, rule)
+					if data, err := os.ReadFile(filepath.Join(cfg.BlockListDir, name)); err != nil || string(data) != rule { //nolint:gosec // G304 - test temp file
+						t.Errorf("%s: got %q, error %v; want %q", name, data, err, rule)
+					}
+				}
+			}
+			if compact {
+				check(compactFixture(t, cfg))
+			} else {
+				b := mapFixture(cfg)
+				check(b)
+				checkNoUnfinishedFiles(t, cfg.BlockListDir, 0)
+				// Also skip files that are unfinished while sdns runs.
+				if _, err := b.downloadBlocklist(feed.URL, "feed.1.tmp"); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.readBlocklists(); err != nil {
+					t.Fatal(err)
+				}
+				check(b)
+				check(mapFixture(cfg))
+			}
+		})
 	}
 }
 
@@ -2008,7 +2292,7 @@ func TestCompactFirstLoadRetriesAfterLocalFailure(t *testing.T) {
 		requests.Add(1)
 		_, _ = io.WriteString(w, "retry.test\n")
 	}, "/")
-	path := filepath.Join(b.cfg.BlockListDir, "dangling")
+	path := filepath.Join(b.cfg.BlockListDir, "broken")
 	if err := os.Symlink(path+".missing", path); err != nil {
 		t.Skip(err)
 	}
@@ -2043,18 +2327,71 @@ func TestCompactFirstLoadRefusedForDiskSpace(t *testing.T) {
 			b.compact.admissionObserver.disk = func(string) (compactAdmissionDisk, error) {
 				return compactAdmissionDisk{available: tc.available, capacity: capacity, block: 4096}, nil
 			}
-			if err := b.refreshCompact(true); err == nil || !strings.Contains(err.Error(), tc.want) {
+			err := b.refreshCompact(true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("refresh error = %v, want %q", err, tc.want)
 			}
 			if b.compact.manifest.Rolling != before {
 				t.Error("refused first load replaced the policy")
 			}
-			if !b.compact.feedSucceeded {
+			if !b.compact.feedSucceeded || compactFeedBrokeOff(err) {
 				t.Error("startup would download the feed again")
 			}
 			rollingExpect(t, b, true, "local.test", "configured.test", "api.test")
 		})
 	}
+}
+
+func TestCompactInstallRequiresCheckpoint(t *testing.T) {
+	b := &BlockList{cfg: compactConfig(t)}
+	admission := compactTestAdmission()
+	disk, checked := admission.disk, false
+	admission.disk = func(stage string) (compactAdmissionDisk, error) {
+		if stage == compactCheckpointManifestStage {
+			if checked {
+				return compactAdmissionDisk{}, syscall.ENOSPC
+			}
+			checked = true
+		}
+		return disk(stage)
+	}
+	_, err := b.initCompact(admission)
+	_ = b.Close()
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("install without space for its checkpoint: %v", err)
+	}
+}
+
+func TestCompactCleanupKeepsSealedCheckpoint(t *testing.T) {
+	cfg := compactConfig(t)
+	b := compactFixture(t, cfg)
+	c := b.compact
+	var sealed uint64
+	// The second build supersedes a checkpoint that is waiting to be saved.
+	for _, body := range []string{"sealed.test\n", "new.test\n"} {
+		writeCompactLocal(t, cfg.BlockListDir, body)
+		if err := b.buildRolling(false, 1<<30, rollingInstallWorkspace, false); err != nil {
+			t.Fatal(err)
+		}
+		if sealed == 0 {
+			sealed = c.manifest.Rolling.Sequence
+		}
+		c.checkpointDeadline = time.Now().Add(-time.Second)
+	}
+	if err := c.cleanupCompactFiles(false); err != nil {
+		t.Fatal(err)
+	}
+	c.syncBeforeRename = func(dir *os.File) error {
+		return errors.Join(c.cleanupCompactFiles(false), dir.Sync())
+	}
+	if err := c.checkpointCompact(); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readCompactManifest(c.dir); err != nil || m.Rolling.Sequence != sealed {
+		t.Fatalf("saved another checkpoint than the waiting one: %v", err)
+	}
+	writeCompactLocal(t, cfg.BlockListDir, "sealed.test\n") // publish nothing newer
+	rollingExpect(t, reopenCompactFixture(t, b), true, "sealed.test")
 }
 
 func TestCompactShutdownCancelsFeedWithoutUnmapping(t *testing.T) {
@@ -2476,12 +2813,33 @@ func TestCompactRemoteHostsParsing(t *testing.T) {
 func TestCompactLocalHostsParsing(t *testing.T) {
 	var out strings.Builder
 	writer := bufio.NewWriter(&out)
-	input := "ignored-column UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n0.0.0.0 left.test " + strings.Repeat("x", compactset.MaxKey+1) + " right.test\n"
-	if skipped, err := scanRollingHosts(strings.NewReader(input), writer, true); err != nil || skipped != 2 {
+	input := "[Adblock Plus 2.0]\n! Blocks ads in com\n0.0.0.0 UPPER..test\n0.0.0.0 skip.test invalid-\xff.test\n0.0.0.0 left.test " + strings.Repeat("x", compactset.MaxKey+1) + " right.test\n"
+	if skipped, err := scanRollingHosts(strings.NewReader(input), writer, true); err != nil || skipped != 4 {
 		t.Fatalf("local skipped %d, error %v", skipped, err)
 	}
 	if err := writer.Flush(); err != nil || out.String() != "upper..test.\nleft.test.\nright.test.\n" {
 		t.Fatalf("local parse = %q, %v", out.String(), err)
+	}
+}
+
+func TestCompactSkipsOtherListFormats(t *testing.T) {
+	other := []string{
+		"site.test##+js(set-cookie, GPC, 1)", "site.test,news.test#@#.ad", "site.test#@$?#p { color: red }",
+		"||ads.test^", "@@||good.test^", "ads.test$popup",
+		"address=/ads.test/0.0.0.0", `local-zone: "ads.test" always_nxdomain`, "http://ads.test/x",
+		"; Blocks names in .to", "$TTL 300", "ads.test IN CNAME .", "0.0.0.0 ads.test ; seen in ad",
+	}
+	rows := strings.Join(other, "\n") + "\n"
+	for _, local := range []bool{false, true} {
+		var out strings.Builder
+		writer := bufio.NewWriter(&out)
+		skipped, err := scanRollingHosts(strings.NewReader(rows+"plain.test\u2003## comment\n0.0.0.0 hosts.test## comment\n0 zero.test a\\;b.test\n"), writer, local)
+		if err := errors.Join(err, writer.Flush()); err != nil || skipped != len(other) || out.String() != "plain.test.\nhosts.test.\nzero.test.\na\\;b.test.\n" {
+			t.Errorf("local %t: parse = %q, skipped %d, error %v", local, out.String(), skipped, err)
+		}
+	}
+	if _, err := scanRollingHosts(strings.NewReader(rows), bufio.NewWriter(io.Discard), false); err == nil {
+		t.Error("accepted a feed without usable rows")
 	}
 }
 
@@ -2884,6 +3242,13 @@ func TestCompactLocalOpenedDirectoryCannotAliasStore(t *testing.T) {
 	rollingExpect(t, b, true, "kept.test")
 }
 
+func TestCompactLocalScanBudget(t *testing.T) {
+	ledger := rollingLedger(rollingRefreshStoreWorkspace)
+	if err := ledger.reserve(43000 * compactFeedKeyCost("entries.txt")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCompactLocalSkipsOversizeName(t *testing.T) {
 	long := strings.Repeat("x", compactset.MaxKey)
 	row := "0.0.0.0 " + long + " new.test " + long + "\n"
@@ -2916,7 +3281,7 @@ func TestCompactRelativeAliasFingerprint(t *testing.T) {
 	}
 	cfg.BlockListDir = "alias"
 	got := compactFixture(t, cfg).compact.manifest.RollingLocalSHA
-	want := fmt.Sprintf("%x", sha256.Sum256([]byte("11:alias/hosts:11:"+body)))
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte("rows 2:11:alias/hosts:11:"+body)))
 	if got != want {
 		t.Fatalf("relative alias fingerprint = %q; want %q", got, want)
 	}

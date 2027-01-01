@@ -190,6 +190,89 @@ func appendCode(dst, name []byte) []byte {
 	}
 }
 
+// Cache the bytes and pending bits after a TLD and its separator. Copy
+// both label and output: the scanner and destination are reused.
+type feedEncoder struct {
+	m    *codeModel
+	tlds [128]struct {
+		label, code  [8]byte
+		bits         codeBits
+		size, length int
+	}
+}
+
+func (e *feedEncoder) encode(dst, name []byte) []byte {
+	end := len(name) - 1
+	if name[end] != '.' {
+		return appendCode(dst, name)
+	}
+	i := bytes.LastIndexByte(name[:end], '.')
+	tld := name[i+1 : end]
+	// Single labels and long TLDs use the general encoder.
+	if i < 0 || len(tld) == 0 || len(tld) > 8 {
+		return appendCode(dst, name)
+	}
+	m := e.m
+	c := &e.tlds[(tld[0]*31+tld[len(tld)-1])&127]
+	var w codeBits
+	// Always compare the full label: collisions only cost a cache miss.
+	if c.length == len(tld) && bytes.Equal(tld, c.label[:len(tld)]) {
+		dst = append(dst, c.code[:c.size]...)
+		w = c.bits
+	} else {
+		w.ctx = startCtx
+		start := len(dst)
+		dst = w.label(m, dst, tld)
+		dst = w.dot(m, dst)
+		if size := len(dst) - start; size <= len(c.code) {
+			copy(c.label[:], tld)
+			copy(c.code[:], dst[start:])
+			c.bits, c.size, c.length = w, size, len(tld)
+		}
+	}
+	for {
+		end = i
+		i = bytes.LastIndexByte(name[:end], '.')
+		dst = w.pairLabel(m, dst, name[i+1:end])
+		if i < 0 {
+			return w.finish(dst)
+		}
+		dst = w.dot(m, dst)
+	}
+}
+
+// Below the TLD, two ordinary symbols fully determine the next context.
+// Their at most 24 bits fit together alongside up to 7 pending bits.
+func (w *codeBits) pairLabel(m *codeModel, dst, label []byte) []byte {
+	ctx, v, n := w.ctx, w.v, w.n
+	prev := dotSym // every call starts immediately after a separator
+	for len(label) >= 2 {
+		a, b := symbol[label[0]], symbol[label[1]]
+		if a == escapeSym || b == escapeSym {
+			break
+		}
+		h := m.rows[m.index[ctx]].enc[a]
+		k := m.rows[m.index[prev*nsyms+a]].enc[b]
+		n += uint(h & 15)
+		v |= uint32(h>>4) << (32 - n)
+		n += uint(k & 15)
+		v |= uint32(k>>4) << (32 - n)
+		for n >= 8 {
+			dst = append(dst, byte(v>>24))
+			v <<= 8
+			n -= 8
+		}
+		ctx = a*nsyms + b
+		prev = b
+		label = label[2:]
+	}
+	w.ctx, w.v, w.n = ctx, v, n
+	if len(label) != 0 {
+		return w.label(m, dst, label)
+	}
+	return dst
+}
+
 func appendName(dst, code []byte) ([]byte, bool) {
 	if len(code) == 0 || len(code) > maxCode || code[len(code)-1] == 0 {
 		return dst, false

@@ -33,7 +33,7 @@ blocklist_compact = true
 |---|---|---|
 | `blocklist_compact` | `false` | Enables compact storage. Supported on Linux and Darwin; enabling it on other platforms stops startup. |
 | `blocklist_compact_dir` | `""` | Empty or omitted uses `<directory>/blocklist-compact`. |
-| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A startup pass in which no feed answers is retried a few times over about a minute. There is no periodic pass without remote URLs. |
+| `blocklist_refresh_interval` | `"0s"` | `"0s"` limits refresh to startup. A positive value must be at least `"1m"` and sets the wait between passes. A startup pass in which no feed answers or a download breaks off is retried a few times over about a minute. There is no periodic pass without remote URLs. |
 | `blocklist_checkpoint_window` | `"24h"` when enabled | sdns starts saving the first downloaded names right away. This delay applies to later changes. Set `"0s"` for no delay. |
 | `blocklist_build_memory` | `"auto"` | RAM for sorted names during a build. `"auto"` uses up to 64 MiB. Set `"0"` to use temporary files or choose a whole number from `"1MiB"` to `"1024MiB"`. |
 
@@ -73,14 +73,20 @@ files, including symlinks to those files. A dangling link anywhere in the tree
 or a root that is not a directory fails the scan rather than removing the
 current local rules. A rule in more than one source stays in the index until
 its last owner drops it.
+Lists hold one name per row (`ads.example` or `*.ads.example`) or hosts rows
+that start with an IP address (`0.0.0.0 ads.example`). `#` starts a comment.
+Adblock, dnsmasq, Unbound and response policy zone (RPZ) syntax is not
+supported. sdns skips rows it recognizes as such, malformed rows, Adblock
+comments and rows longer than 64 KiB, and logs how many rows were affected. It
+rejects a remote feed that has skipped rows and no usable ones.
 The compact index accepts names up to 1,024 bytes including the final dot,
-which covers escaped DNS names. Malformed rows are skipped in remote feeds
-and local files. In a local file, a longer name is skipped without dropping
-the other names in its row. A remote response with malformed rows and no
-usable rules is rejected.
-Old copies saved by the map backend count as local rules too. Check for them
+which covers escaped DNS names. In a local file, a name that is too long is
+skipped without dropping the others in its row.
+Files saved by the map backend count as local rules too. Check for old copies
 before switching, or they can keep blocking entries that the remote feed has
-removed.
+removed. This includes `*.tmp` downloads that sdns 1.9.4 or older left behind
+when it was stopped. Newer versions keep unfinished files in a subfolder that
+sdns creates and marks as its own, which compact mode does not read.
 
 First install serves local and configured rules while remote feeds are
 downloaded in the background. On later starts sdns opens the checkpoint
@@ -95,14 +101,22 @@ HTTP validators; other feeds and local files can still update.
 If a feed loses more than half of its rules, sdns keeps the previous list unless
 the next pass returns the same reduced rules. A different reduced list starts
 confirmation over, as does restarting sdns. With periodic refresh disabled,
-sdns checks again after one minute while a confirmation is pending.
+sdns checks again after one minute while a confirmation is pending, then waits
+twice as long each time, up to an hour.
+
+Feeds are downloaded over HTTP/1.1. A slow download may continue while at least
+128 KiB of uncompressed list arrive per second; sdns waits at most 30 seconds
+for more data. It refuses a response without a `Content-Length` or chunked
+encoding, also with gzip, because a broken connection could look like a
+complete list.
 
 The [blocking rules]({{ '/docs/configuration/access-control/' | relative_url }}#blocking-names)
 still apply. Configured rules and manual API edits are separate from the feed
 and local index. `SIGHUP` adds newly configured `blocklist` entries and replaces
-the whitelist. Removing an entry from the configuration does not unblock it;
-remove it through the API. An API removal suppresses the exact stored rule,
-not a surviving parent rule or independently stored child rules.
+the whitelist. An entry removed from the configuration stays blocked until a
+restart, or until you remove it through the API. An API removal suppresses the
+exact stored rule, not a surviving parent rule or independently stored child
+rules.
 
 ## Resource checks
 
@@ -115,6 +129,11 @@ limits, only `MemAvailable` applies.
 The checks estimate memory to prepare the update and reopen it later. They do
 not cap the process or account for future changes in available RAM. Mapped
 pages still use RAM when resident.
+
+For example, with 1.07 million names and 34,000 changes, allow about 25 MiB
+of available RAM for a refresh. A first load of that size also needs about
+25 MiB. More names, larger changes or older changes still on disk raise
+these estimates. The free disk space requirement is separate.
 
 While no feed has stored names, sdns requests each feed at most once per pass.
 Normally, sdns stores up to 480,000 distinct names across all feeds as one

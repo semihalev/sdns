@@ -3,18 +3,22 @@ package blocklist
 import (
 	"bufio"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/semihalev/sdns/internal/atomicfile"
 	"github.com/semihalev/zlog/v2"
 )
 
@@ -55,12 +59,14 @@ func (h *hostCounter) increment(host string) int64 {
 	return 1
 }
 
+const blocklistHTTPTimeout = 30 * time.Second
+
 var (
 	timesSeen = newHostCounter()
 
 	// httpClient is a shared HTTP client with reasonable timeout.
 	httpClient = &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: blocklistHTTPTimeout,
 	}
 )
 
@@ -69,6 +75,120 @@ var (
 // (Steven Black ~5 MiB, OISD ~15 MiB, URLhaus full ~30 MiB) while
 // stopping a runaway or hostile remote from filling disk.
 const maxBlocklistBytes = 200 << 20
+
+// sdns keeps unfinished downloads and saves in a folder it creates in the list
+// directory, where a finished save can be renamed into place. Only the marker
+// shows that sdns created a folder. Any other folder is the user's, whatever
+// its name: it is loaded and never changed.
+const (
+	unfinishedPrefix = ".sdns-tmp-"
+	unfinishedMarker = ".sdns-owned"
+)
+
+// unfinishedText is the marker's content. It names the folder, so the marker in
+// a renamed or copied folder is not valid. It is a comment, so a cut-off marker
+// adds no rules.
+func unfinishedText(dir string) string {
+	return "# sdns keeps unfinished blocklist files in " + filepath.Base(dir) + " and removes this folder at startup.\n"
+}
+
+// isUnfinishedDir reports whether sdns created dir, an entry of the list
+// directory, for unfinished files.
+func isUnfinishedDir(dir string) bool {
+	if !strings.HasPrefix(filepath.Base(dir), unfinishedPrefix) {
+		return false
+	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return false
+	}
+	marker, want := filepath.Join(dir, unfinishedMarker), unfinishedText(dir)
+	info, err := os.Lstat(marker)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(want)) {
+		return false
+	}
+	text, err := os.ReadFile(marker) //nolint:gosec // G304 - path in the configured list directory
+	return err == nil && string(text) == want
+}
+
+// ensureUnfinishedDir returns the folder for unfinished files. A new one is
+// marked before anything else is written to it.
+func (b *BlockList) ensureUnfinishedDir() (string, error) {
+	b.unfinishedMu.Lock()
+	defer b.unfinishedMu.Unlock()
+	if b.unfinished != "" && isUnfinishedDir(b.unfinished) {
+		return b.unfinished, nil
+	}
+	dir, err := os.MkdirTemp(b.cfg.BlockListDir, unfinishedPrefix+"*")
+	if err != nil {
+		return "", err
+	}
+	if err := markUnfinishedDir(dir); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	b.unfinished = dir
+	return dir, nil
+}
+
+// markUnfinishedDir syncs the marker and its folder, so a power cut does not
+// keep an unfinished file but lose the marker. Not every filesystem can sync a
+// folder or change its mode, so those two steps may fail.
+func markUnfinishedDir(dir string) error {
+	// Compact mode may run as another user and has to recognize the folder.
+	_ = os.Chmod(dir, 0755) //nolint:gosec // G302 - the files inside keep their own modes
+
+	f, err := os.OpenFile(filepath.Join(dir, unfinishedMarker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644) //nolint:gosec // G302, G304 - marker without private data
+	if err != nil {
+		return err
+	}
+	_ = f.Chmod(0644) // whatever the umask
+	_, err = f.WriteString(unfinishedText(dir))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	_ = atomicfile.SyncDir(dir)
+	return err
+}
+
+// cleanUnfinished removes the folders that stopped processes left behind.
+func (b *BlockList) cleanUnfinished() {
+	entries, err := os.ReadDir(b.cfg.BlockListDir)
+	if err != nil {
+		return // reported when the lists are read
+	}
+	for _, e := range entries {
+		dir := filepath.Join(b.cfg.BlockListDir, e.Name())
+		if !isUnfinishedDir(dir) {
+			continue
+		}
+		// Read-only list directories can still serve local rules.
+		if err := removeUnfinishedDir(dir); err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+			zlog.Warn("Unfinished blocklist cleanup failed", "dir", dir, "error", err.Error())
+		}
+	}
+}
+
+// removeUnfinishedDir removes the marker last. Without it, files left by an
+// interrupted cleanup would be loaded as the user's.
+func removeUnfinishedDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() == unfinishedMarker {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	_ = atomicfile.SyncDir(dir)
+	return os.RemoveAll(dir)
+}
 
 // loadInitial applies configured whitelist/blocklist entries and
 // reads any existing local blocklist files. Runs synchronously
@@ -90,6 +210,7 @@ func (b *BlockList) loadInitial() {
 	}
 
 	if _, err := os.Stat(b.cfg.BlockListDir); err == nil {
+		b.cleanUnfinished()
 		if err := b.readBlocklists(); err != nil {
 			zlog.Warn("Read local blocklists failed", "dir", b.cfg.BlockListDir, "error", err.Error())
 		}
@@ -116,23 +237,22 @@ func (b *BlockList) refreshRemote() {
 	}
 }
 
-func (b *BlockList) downloadBlocklist(uri, name string) (err error) {
-	filePath := filepath.Join(b.cfg.BlockListDir, name)
+func (b *BlockList) downloadBlocklist(uri, name string) (path string, err error) {
+	dir, err := b.ensureUnfinishedDir()
+	if err != nil {
+		return "", err
+	}
+	filePath := filepath.Join(dir, name)
 
 	output, err := os.Create(filePath) //nolint:gosec // G304 - path from config, not user input
 	if err != nil {
-		return fmt.Errorf("error creating file: %w", err)
+		return "", fmt.Errorf("error creating file: %w", err)
 	}
 
-	// If this function returns an error, drop the partial file, it
-	// otherwise lingers in the blocklist directory until the next
-	// successful download of the same (host, count) and, critically,
-	// is parsed by readBlocklists() in the meantime so truncated or
-	// oversize content would still feed into the active blocklist.
+	// Only hand complete downloads to the parser.
 	defer func() {
-		closeErr := output.Close()
-		if closeErr != nil {
-			zlog.Warn("Blocklist file close failed", "name", name, "error", closeErr.Error())
+		if closeErr := output.Close(); closeErr != nil && err == nil {
+			path, err = "", fmt.Errorf("error closing file: %w", closeErr)
 		}
 		if err != nil {
 			if rmErr := os.Remove(filePath); rmErr != nil && !os.IsNotExist(rmErr) {
@@ -143,13 +263,13 @@ func (b *BlockList) downloadBlocklist(uri, name string) (err error) {
 
 	response, err := httpClient.Get(uri)
 	if err != nil {
-		return fmt.Errorf("error downloading source: %w", err)
+		return "", fmt.Errorf("error downloading source: %w", err)
 	}
 	defer response.Body.Close()
 
 	// Check response status
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", response.StatusCode)
+		return "", fmt.Errorf("unexpected status code: %d", response.StatusCode)
 	}
 
 	// Cap the download so a runaway or malicious remote can't fill
@@ -158,13 +278,13 @@ func (b *BlockList) downloadBlocklist(uri, name string) (err error) {
 	// silently truncating.
 	n, err := io.Copy(output, io.LimitReader(response.Body, maxBlocklistBytes+1))
 	if err != nil {
-		return fmt.Errorf("error copying output: %w", err)
+		return "", fmt.Errorf("error copying output: %w", err)
 	}
 	if n > maxBlocklistBytes {
-		return fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
+		return "", fmt.Errorf("blocklist exceeds %d bytes", maxBlocklistBytes)
 	}
 
-	return nil
+	return filePath, nil
 }
 
 // fileNameForHost makes a URL host safe to use as a file name, and keeps
@@ -206,8 +326,9 @@ func sanitizeHostLabel(host string) string {
 
 func (b *BlockList) fetchBlocklist() {
 	var wg sync.WaitGroup
+	downloads := make([]string, len(b.cfg.BlockLists))
 
-	for _, uri := range b.cfg.BlockLists {
+	for i, uri := range b.cfg.BlockLists {
 		u, err := url.Parse(uri)
 		if err != nil {
 			zlog.Error("Invalid blocklist URL", "uri", uri, "error", err.Error())
@@ -225,17 +346,34 @@ func (b *BlockList) fetchBlocklist() {
 		fileName := fmt.Sprintf("%s.%d.tmp", fileNameForHost(host), count)
 
 		wg.Add(1)
-		go func(uri string, name string) {
+		go func() {
 			defer wg.Done()
 
 			zlog.Info("Fetching blacklist", "uri", uri)
-			if err := b.downloadBlocklist(uri, name); err != nil {
+			path, err := b.downloadBlocklist(uri, fileName)
+			if err != nil {
 				zlog.Error("Fetching blacklist", "uri", uri, "error", err.Error())
+				return
 			}
-		}(uri, fileName)
+			downloads[i] = path
+		}()
 	}
 
 	wg.Wait()
+	// A name is skipped if its parent is already blocked, so the order matters
+	// once the parent is removed. Keep the order of a directory scan.
+	slices.Sort(downloads)
+	for _, path := range downloads {
+		if path == "" {
+			continue
+		}
+		if err := b.readBlocklist(path); err != nil {
+			zlog.Error("Read downloaded blocklist failed", "path", path, "error", err.Error())
+		}
+		if err := os.Remove(path); err != nil {
+			zlog.Warn("Downloaded blocklist cleanup failed", "path", path, "error", err.Error())
+		}
+	}
 }
 
 func (b *BlockList) readBlocklists() error {
@@ -246,6 +384,7 @@ func (b *BlockList) readBlocklists() error {
 		return nil
 	}
 
+	root := filepath.Clean(b.cfg.BlockListDir)
 	err := filepath.Walk(b.cfg.BlockListDir, func(path string, f os.FileInfo, walkErr error) error {
 		// When Walk reports an error (unreadable dir, concurrent
 		// removal, permission flip), f may be nil. Log and skip
@@ -258,25 +397,13 @@ func (b *BlockList) readBlocklists() error {
 		if f == nil {
 			return nil
 		}
-		if !f.IsDir() {
-			file, err := os.Open(path) //nolint:gosec // G304 - path from walk, not user input
-			if err != nil {
-				return fmt.Errorf("error opening file: %w", err)
+		if f.IsDir() {
+			if path != b.cfg.BlockListDir && filepath.Dir(path) == root && b.skipUnfinishedDir(path) {
+				return filepath.SkipDir
 			}
-
-			if err = b.parseHostFile(file); err != nil {
-				_ = file.Close()
-				return fmt.Errorf("error parsing hostfile: %w", err)
-			}
-
-			_ = file.Close()
-
-			if filepath.Ext(path) == ".tmp" {
-				_ = os.Remove(path) //nolint:gosec // G122 - trusted local temp files, not user-controlled symlinks
-			}
+			return nil
 		}
-
-		return nil
+		return b.readBlocklist(path)
 	})
 
 	if err != nil {
@@ -285,6 +412,25 @@ func (b *BlockList) readBlocklists() error {
 
 	zlog.Info("Blocked domains loaded", "total", b.Length())
 
+	return nil
+}
+
+// skipUnfinishedDir waits for a folder being created to get its marker.
+func (b *BlockList) skipUnfinishedDir(dir string) bool {
+	b.unfinishedMu.Lock()
+	defer b.unfinishedMu.Unlock()
+	return isUnfinishedDir(dir)
+}
+
+func (b *BlockList) readBlocklist(path string) error {
+	file, err := os.Open(path) //nolint:gosec // G304 - local list or download
+	if err != nil {
+		return fmt.Errorf("error opening file: %w", err)
+	}
+	defer file.Close()
+	if err := b.parseHostFile(file); err != nil {
+		return fmt.Errorf("error parsing hostfile: %w", err)
+	}
 	return nil
 }
 

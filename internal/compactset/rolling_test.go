@@ -5,6 +5,7 @@ package compactset
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -234,7 +235,8 @@ func TestRollingKeptRunsLeaveWorkspace(t *testing.T) {
 	defer rollingTestClose(t, base)
 	var body strings.Builder
 	for i := range 200 {
-		fmt.Fprintf(&body, "%0120d.example.\n", i)
+		// Vary the whole code so even prefix-compressed runs exceed workspace.
+		fmt.Fprintf(&body, "%s.example.\n", strings.Repeat(fmt.Sprintf("%012d", i), 10))
 	}
 	opt.FirstSegment = &RollingFirstSegment{Base: base, Owners: 1, MaxKeys: 200}
 	var sizes, cursors [2]int
@@ -420,8 +422,22 @@ func TestRollingRandomizedModel(t *testing.T) {
 			if workspace == 0 && c.dir == "" {
 				t.Fatalf("step %d owner %d: expected spill", step, i)
 			}
-			if c.Adds != n || c.Removes != n {
-				t.Fatalf("step %d owner %d: unexpected diff +%d -%d", step, i, c.Adds, c.Removes)
+			if c.Adds != n || c.Removes != n || c.Kept != len(have)-n {
+				t.Fatalf("step %d owner %d: got +%d -%d kept %d, want +%d -%d kept %d", step, i, c.Adds, c.Removes, c.Kept, n, n, len(have)-n)
+			}
+			want := make(map[string]bool, 2*n)
+			for j := range n {
+				want[have[j]], want[absent[j]] = true, true
+			}
+			err := c.Iterate(t.Context(), func(key []byte) error {
+				if !want[string(key)] {
+					t.Fatalf("step %d owner %d: unexpected or repeated change %q", step, i, key)
+				}
+				delete(want, string(key))
+				return nil
+			})
+			if err != nil || len(want) != 0 {
+				t.Fatalf("step %d owner %d: missing changes %v, error %v", step, i, want, err)
 			}
 			changes = append(changes, c)
 		}
@@ -655,6 +671,84 @@ func TestRollingApplyUnlinksFullyFoldedSegment(t *testing.T) {
 	}
 }
 
+func TestRollingCollectorGrowthBudget(t *testing.T) {
+	const budget = 64 << 10
+	var keys rollingKeySet
+	dir := t.TempDir()
+	z := rollingCollector{keys: &keys, budget: budget, scratch: func() (string, error) { return dir, nil }}
+	defer func() {
+		if err := z.closeRun(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := range 100 {
+		key := bytes.Repeat([]byte{byte(i)}, 1100)
+		oldArena, oldSpans := cap(keys.arena), cap(keys.spans)
+		if err := z.add(key); err != nil {
+			t.Fatal(err)
+		}
+		peak := keys.retainedBytes()
+		if cap(keys.arena) != oldArena {
+			peak += int64(oldArena)
+		}
+		if cap(keys.spans) != oldSpans {
+			peak += int64(oldSpans) * spanBytes
+		}
+		if peak > budget {
+			t.Fatalf("key %d: growth requires %d bytes, budget %d", i, peak, budget)
+		}
+	}
+}
+
+func TestRollingCollectorGroupsLongKeys(t *testing.T) {
+	const count = 100
+	for _, short := range []uint32{0, 527, 5000} {
+		t.Run(fmt.Sprint(short), func(t *testing.T) {
+			var keys rollingKeySet
+			dir := t.TempDir()
+			z := rollingCollector{keys: &keys, budget: 16 << 10, scratch: func() (string, error) { return dir, nil }}
+			defer func() {
+				if err := z.closeRun(); err != nil {
+					t.Error(err)
+				}
+			}()
+			for i := range short {
+				if err := z.add(binary.BigEndian.AppendUint32(nil, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := z.runs
+			for i := count; i > 0; i-- {
+				if err := z.add(bytes.Repeat([]byte{byte(i)}, maxCode)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if runs := z.runs - before; runs > count/2+2 {
+				t.Fatalf("%d descending long keys made %d runs", count, runs)
+			}
+		})
+	}
+}
+
+func TestRollingDiffSeenSkipsFoldedSegments(t *testing.T) {
+	r := Rolling{
+		baseCount: 8,
+		segments:  make([]rollingSegmentMap, 2),
+		m:         RollingManifest{Segments: []rollingSegment{{Count: 8192}, {Count: 16}}},
+		overlay:   []rollingOverlay{{segment: 1}, {segment: 1, run: 1}},
+	}
+	available := int64(64)
+	seen := r.diffSeen(&available)
+	if available != 61 || len(seen[1]) != 0 || len(seen[2]) != 2 {
+		t.Fatalf("bitmap sizes %d, %d; %d bytes left, want 0, 2 and 61", len(seen[1]), len(seen[2]), available)
+	}
+	available = 1
+	r.diffSeen(&available)
+	if available != 0 {
+		t.Fatalf("bitmap charge left %d bytes from a one-byte budget", available)
+	}
+}
+
 func TestRollingSpillMatchesMemory(t *testing.T) {
 	var base, next []string
 	for i := range 80 {
@@ -678,8 +772,8 @@ func TestRollingSpillMatchesMemory(t *testing.T) {
 			if spilled, want := writes > 0, budget != maxMemory; spilled != want {
 				t.Fatalf("diff admitted %d scratch writes; want spill: %t", writes, want)
 			}
-			if c.Adds != 67 || c.Removes != 67 {
-				t.Fatalf("diff +%d -%d, want +67 -67", c.Adds, c.Removes)
+			if c.Adds != 67 || c.Removes != 67 || c.Kept != 13 {
+				t.Fatalf("diff +%d -%d kept %d, want +67 -67 kept 13", c.Adds, c.Removes, c.Kept)
 			}
 			m = rollingTestApply(t, refresh, c)
 			if m.Count != 80 {
@@ -792,7 +886,7 @@ func TestRollingParallelDiffCancelsOnRefusedWrite(t *testing.T) {
 	}
 }
 
-func TestRollingDiffCancelsDuringFinalJoin(t *testing.T) {
+func TestRollingDiffCancelsDuringRemovals(t *testing.T) {
 	const budget = 1 << 20
 	opt := RollingOptions{Dir: t.TempDir(), Owners: []string{"feed"}}
 	keys := make([]string, 4096)
@@ -805,7 +899,8 @@ func TestRollingDiffCancelsDuringFinalJoin(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	visited := 0
-	err := r.diffJoin(ctx, &rollingPartMerge{}, r.parts, &rollingKeySet{}, 1, nil, nil, true, nil, func([]byte) error {
+	available := int64(budget)
+	err := r.diffRemoves(ctx, r.parts, 1, r.diffSeen(&available), func([]byte) error {
 		visited++
 		if visited == 1 {
 			cancel()
@@ -813,7 +908,7 @@ func TestRollingDiffCancelsDuringFinalJoin(t *testing.T) {
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) || visited == 0 || visited > 1024 {
-		t.Fatalf("final join = %v after %d of %d removals", err, visited, len(keys))
+		t.Fatalf("removal pass = %v after %d of %d removals", err, visited, len(keys))
 	}
 }
 

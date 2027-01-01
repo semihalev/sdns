@@ -867,6 +867,7 @@ func (b *BlockList) refreshRolling(refreshRemote bool) error {
 	var uris []string
 	if refreshRemote {
 		uris = b.cfg.BlockLists
+		c.feedSucceeded = false
 		// A delta and its fallback rebuild belong to the same pass. Neither
 		// may confirm a candidate first seen by the other.
 		c.priorFeedShrinks = c.pendingFeedShrinks
@@ -957,7 +958,7 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 		}
 	}
 	if errors.Is(err, errCompactFeedWorking) {
-		return workspace, errors.Join(err, admissionErr)
+		return uint64(ledger.limit), errors.Join(err, admissionErr) //nolint:gosec // positive workspace
 	}
 	if err != nil {
 		return 0, err
@@ -1037,13 +1038,12 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 			})
 		}, nil); err != nil {
 			if errors.Is(err, errCompactFeedWorking) {
-				return workspace, err
+				return uint64(ledger.limit), err //nolint:gosec // positive workspace
 			}
 			return 0, err
 		}
 	}
 	var feedErrors []error
-	ownerCount := c.rollingOwnerCount()
 	for _, uri := range uris {
 		id := compactSourceID(uri)
 		if _, seen := metadata[id]; seen {
@@ -1069,11 +1069,8 @@ func (b *BlockList) refreshRollingDelta(uris []string) (failedLocalWorkspace uin
 				if change == nil || change.Removes <= change.Adds {
 					return nil
 				}
-				before, err := ownerCount(id)
-				if err != nil {
-					return err
-				}
-				after := before - change.Removes + change.Adds
+				before := change.Kept + change.Removes
+				after := change.Kept + change.Adds
 				if after >= before-after {
 					return nil
 				}
