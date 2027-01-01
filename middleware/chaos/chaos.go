@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -95,7 +96,7 @@ func (c *Chaos) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 
 	var answer *dns.TXT
 
-	switch q.Name {
+	switch strings.ToLower(q.Name) {
 	case "version.bind.", "version.server.":
 		answer = c.makeVersion(q.Name)
 
