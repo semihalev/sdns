@@ -12,6 +12,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/semihalev/sdns/config"
+	"github.com/semihalev/sdns/internal/dnsname"
 	"github.com/semihalev/sdns/middleware"
 )
 
@@ -95,23 +96,25 @@ func (c *Chaos) ServeDNS(ctx context.Context, ch *middleware.Chain) {
 
 	var answer *dns.TXT
 
-	switch q.Name {
-	case "version.bind.", "version.server.":
+	is := func(name string) bool { return dnsname.CanonicalCompare(q.Name, name) == 0 }
+
+	switch {
+	case is("version.bind."), is("version.server."):
 		answer = c.makeVersion(q.Name)
 
-	case "hostname.bind.", "id.server.":
+	case is("hostname.bind."), is("id.server."):
 		answer = c.makeIdentity(q.Name)
 
-	case "uptime.bind.", "uptime.server.":
+	case is("uptime.bind."), is("uptime.server."):
 		answer = c.makeUptime(q.Name)
 
-	case "platform.bind.", "platform.server.":
+	case is("platform.bind."), is("platform.server."):
 		answer = c.makePlatform(q.Name)
 
-	case "fingerprint.bind.", "fingerprint.server.":
+	case is("fingerprint.bind."), is("fingerprint.server."):
 		answer = c.makeFingerprint(q.Name)
 
-	case "stats.bind.", "stats.server.":
+	case is("stats.bind."), is("stats.server."):
 		answer = c.makeStats(q.Name)
 
 	default:
