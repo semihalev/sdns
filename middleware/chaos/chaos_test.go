@@ -523,7 +523,7 @@ func TestUptimeFormatting(t *testing.T) {
 func TestServeDNS_QueryNameCase(t *testing.T) {
 	c := New(testConfig(true, "1.5.0"))
 
-	for _, qname := range []string{"VERSION.BIND.", "Version.Server.", "ID.SERVER.", "hostname.BIND."} {
+	for _, qname := range []string{"VERSION.BIND.", "Version.Server.", "ID.SERVER.", "hostname.BIND.", `\086ERSION.BIND.`} {
 		t.Run(qname, func(t *testing.T) {
 			req := new(dns.Msg)
 			req.SetQuestion(qname, dns.TypeTXT)
